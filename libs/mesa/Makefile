@@ -2,7 +2,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=mesa
 PKG_VERSION:=26.3.1
-PKG_RELEASE:=3
+PKG_RELEASE:=4
 
 PKG_SOURCE:=$(PKG_NAME)-$(PKG_VERSION).tar.xz
 PKG_SOURCE_URL:=https://archive.mesa3d.org/
@@ -19,7 +19,7 @@ MESA_PYTHON_BUILD_DEPENDS:=python3/host python-mako/host python-packaging/host \
 PKG_BUILD_DEPENDS:=$(MESA_PYTHON_BUILD_DEPENDS) glslang/host libva vulkan-headers \
 		   MESA_TARGET_LLVM:llvm MESA_USE_LLVM:mesa/host
 
-HOST_BUILD_DEPENDS:=$(MESA_PYTHON_BUILD_DEPENDS) spirv-tools/host MESA_USE_LLVM:llvm
+HOST_BUILD_DEPENDS:=$(MESA_PYTHON_BUILD_DEPENDS) spirv-tools/host MESA_USE_LLVM:llvm/host
 
 PKG_CONFIG_DEPENDS:= \
 	CONFIG_PACKAGE_libmesa-amd \
