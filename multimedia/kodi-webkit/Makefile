@@ -1,7 +1,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=kodi-webkit
-PKG_RELEASE:=1
+PKG_RELEASE:=2
 
 PKG_SOURCE_PROTO:=git
 PKG_SOURCE_URL:=https://github.com/dangowrt/kodi-webkit.git
@@ -23,7 +23,7 @@ define Package/kodi-webkit
   TITLE:=WPE WebKit client for Kodi web apps
   URL:=https://github.com/dangowrt/kodi-webkit
   DEPENDS:=+libwpewebkit +libgio-gnutls +libgst1audio +libgst1video +libgst1allocators \
-	+bubblewrap +xdg-dbus-proxy +USE_MUSL:gcompat
+	+bubblewrap +xdg-dbus-proxy +USE_MUSL:gcompat +kmod-dma-buf-heap-system
 endef
 
 define Package/kodi-webkit/description
