@@ -1,0 +1,439 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Daniel Golle <daniel@makrotopia.org>
+Date: Tue, 1 Dec 2026 11:21:51 +0000
+Subject: [PATCH] WebPlayer: show how far a filter list is prepared
+
+Compiling a large content filter list takes WebKit minutes on a slow
+board, while the dialog a web app waits in names only the list. The web
+client reports how far it has converted and compiled a shared list with
+content_filter_list_progress, new in version 2 of kodi_web_manager_v1,
+in units of work each stage counts, and CWebFilterLists counts the bytes
+of a list download against its length. The dialog shows the stage, which
+of the app's lists it waits for, and a bar that moves with those
+reports; a stage without a total, such as a download with an encoded
+body, whose decoded length is unknown, shows no bar.
+
+Signed-off-by: Daniel Golle <daniel@makrotopia.org>
+---
+ .../resources/strings.po                      | 20 ++++++++++-
+ xbmc/cores/WebPlayer/WebClientManager.cpp     | 24 +++++++++++++
+ xbmc/cores/WebPlayer/WebClientManager.h       |  5 +++
+ xbmc/cores/WebPlayer/WebFilterLists.cpp       | 36 +++++++++++++++++++
+ xbmc/cores/WebPlayer/WebFilterLists.h         | 34 +++++++++++++++++-
+ xbmc/cores/WebPlayer/WebPlayer.cpp            | 30 +++++++++++++++-
+ .../linux/waylandhost/WaylandHost.cpp         | 21 ++++++++++-
+ xbmc/platform/linux/waylandhost/WaylandHost.h | 13 +++++++
+ .../waylandhost/protocol/kodi-web-v1.xml      | 22 +++++++++++-
+ 9 files changed, 200 insertions(+), 5 deletions(-)
+
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -26076,7 +26076,25 @@ msgctxt "#40270"
+ msgid "Let the app play protected video through the DRM module, such as Widevine. Off offers the app no DRM, and a service such as YouTube then serves its free video in the clear, which the hardware decodes. On also plays protected video, but the DRM module decodes it in software, which on small devices may be too slow for high resolutions."
+ msgstr ""
+ 
+-#empty strings from id 40271 to 40399
++#. Progress text while the web client converts a content filter list to the engine's rules
++#: xbmc/cores/WebPlayer/WebPlayer.cpp
++msgctxt "#40271"
++msgid "Converting the content filter list {0:s}"
++msgstr ""
++
++#. Progress text while the web engine compiles a content filter list
++#: xbmc/cores/WebPlayer/WebPlayer.cpp
++msgctxt "#40272"
++msgid "Compiling the content filter list {0:s}"
++msgstr ""
++
++#. Progress text naming which of a web app's content filter lists the dialog is about
++#: xbmc/cores/WebPlayer/WebPlayer.cpp
++msgctxt "#40273"
++msgid "List {0:d} of {1:d}"
++msgstr ""
++
++#empty strings from id 40274 to 40399
+ 
+ # Video versions
+ 
+--- a/xbmc/cores/WebPlayer/WebClientManager.cpp
++++ b/xbmc/cores/WebPlayer/WebClientManager.cpp
+@@ -556,6 +556,30 @@ void CWebClientManager::OnWebFilterListP
+     m_filterLists->OnPrepared(name, prepared);
+ }
+ 
++CWebFilterLists::Progress CWebClientManager::FilterListProgress(const std::string& name) const
++{
++  std::unique_lock lock(m_lock);
++  return m_filterLists ? m_filterLists->GetProgress(name) : CWebFilterLists::Progress{};
++}
++
++void CWebClientManager::OnWebFilterListProgress(const std::string& name,
++                                                uint32_t stage,
++                                                uint32_t done,
++                                                uint32_t total)
++{
++  CWebFilterLists::Stage listStage;
++  if (stage == static_cast<uint32_t>(WebFilterListStage::CONVERT))
++    listStage = CWebFilterLists::Stage::CONVERT;
++  else if (stage == static_cast<uint32_t>(WebFilterListStage::COMPILE))
++    listStage = CWebFilterLists::Stage::COMPILE;
++  else
++    return;
++
++  std::unique_lock lock(m_lock);
++  if (m_filterLists)
++    m_filterLists->OnProgress(name, listStage, done, total);
++}
++
+ // the client finds a video socket only while pages' video goes to a display plane
+ void CWebClientManager::UpdateVideo()
+ {
+--- a/xbmc/cores/WebPlayer/WebClientManager.h
++++ b/xbmc/cores/WebPlayer/WebClientManager.h
+@@ -152,6 +152,7 @@ public:
+    */
+   std::set<std::string> WantFilterLists(const std::string& profile);
+   CWebFilterLists::ListState FilterListState(const std::string& name) const;
++  CWebFilterLists::Progress FilterListProgress(const std::string& name) const;
+ 
+   /*!
+    * \brief Set whenever a filter list's state changes
+@@ -187,6 +188,10 @@ public:
+   void OnWebViewCreated(const std::string& profile, WAYLANDHOST::CWaylandSurface& surface) override;
+   void OnWebViewUnavailable(const std::string& profile, const std::string& message) override;
+   void OnWebFilterListPrepared(const std::string& name, bool prepared) override;
++  void OnWebFilterListProgress(const std::string& name,
++                               uint32_t stage,
++                               uint32_t done,
++                               uint32_t total) override;
+   void OnWebViewUrl(const std::string& profile, const std::string& url) override;
+   void OnWebViewTitle(const std::string& profile, const std::string& title) override;
+   void OnWebViewProgress(const std::string& profile, uint32_t percent) override;
+--- a/xbmc/cores/WebPlayer/WebFilterLists.cpp
++++ b/xbmc/cores/WebPlayer/WebFilterLists.cpp
+@@ -278,6 +278,9 @@ bool CWebFilterLists::FetchAll(bool all)
+ 
+     const Result result = Fetch(name, m_lists.at(name));
+     lock.lock();
++    const auto progress = m_progress.find(name);
++    if (progress != m_progress.end() && progress->second.stage == Stage::FETCH)
++      m_progress.erase(progress);
+     if (result == Result::FAILED)
+       fetched = false;
+     else
+@@ -308,6 +311,7 @@ bool CWebFilterLists::Hand(const std::st
+   std::unique_lock lock(m_lock);
+   m_handed.insert(name);
+   m_prepareFailed.erase(name);
++  m_progress.erase(name);
+   lock.unlock();
+   m_host.WebSetContentFilterList(name, path);
+   return true;
+@@ -329,9 +333,34 @@ CWebFilterLists::ListState CWebFilterLis
+   return ListState::FETCHING;
+ }
+ 
++CWebFilterLists::Progress CWebFilterLists::GetProgress(const std::string& name) const
++{
++  std::unique_lock lock(m_lock);
++  const auto progress = m_progress.find(name);
++  return progress == m_progress.end() ? Progress{} : progress->second;
++}
++
++void CWebFilterLists::SetProgress(const std::string& name, const Progress& progress)
++{
++  std::unique_lock lock(m_lock);
++  m_progress[name] = progress;
++  lock.unlock();
++  m_changed.Set();
++}
++
++void CWebFilterLists::OnProgress(const std::string& name,
++                                 Stage stage,
++                                 uint64_t done,
++                                 uint64_t total)
++{
++  if (m_lists.count(name))
++    SetProgress(name, {stage, done, total});
++}
++
+ void CWebFilterLists::OnPrepared(const std::string& name, bool prepared)
+ {
+   std::unique_lock lock(m_lock);
++  m_progress.erase(name);
+   if (prepared)
+   {
+     m_prepared.insert(name);
+@@ -351,6 +380,7 @@ void CWebFilterLists::ClientGone()
+   std::unique_lock lock(m_lock);
+   m_prepared.clear();
+   m_prepareFailed.clear();
++  std::erase_if(m_progress, [](const auto& entry) { return entry.second.stage != Stage::FETCH; });
+   lock.unlock();
+   m_changed.Set();
+ }
+@@ -403,11 +433,17 @@ CWebFilterLists::Result CWebFilterLists:
+     return Result::UNCHANGED;
+   }
+ 
++  // CCurlFile gives no length for an encoded body, whose decoded size is unknown
++  const int64_t length = http.GetLength();
++  const uint64_t total = length > 0 ? length : 0;
+   std::string list;
+   char buffer[65536];
+   ssize_t read;
+   while ((read = http.Read(buffer, sizeof(buffer))) > 0)
++  {
+     list.append(buffer, read);
++    SetProgress(name, {Stage::FETCH, list.size(), total});
++  }
+   const std::string etag = http.GetHttpHeader().GetValue("etag");
+   const std::string modified = http.GetHttpHeader().GetValue("last-modified");
+   const std::string fetched = http.GetHttpHeader().GetValue("date");
+--- a/xbmc/cores/WebPlayer/WebFilterLists.h
++++ b/xbmc/cores/WebPlayer/WebFilterLists.h
+@@ -12,6 +12,7 @@
+ #include "threads/Event.h"
+ #include "threads/Thread.h"
+ 
++#include <cstdint>
+ #include <map>
+ #include <set>
+ #include <string>
+@@ -51,8 +52,27 @@ public:
+     PREPARE_FAILED,
+   };
+ 
++  enum class Stage
++  {
++    NONE,
++    FETCH,
++    CONVERT,
++    COMPILE,
++  };
++
++  /*!
++   * \brief Units of work done in a stage of a list's way to the web client;
++   * total is 0 when the stage does not know it
++   */
++  struct Progress
++  {
++    Stage stage{Stage::NONE};
++    uint64_t done{0};
++    uint64_t total{0};
++  };
++
+   /*!
+-   * \brief changed is set whenever a list's state changes
++   * \brief changed is set whenever a list's state or progress changes
+    */
+   CWebFilterLists(WAYLANDHOST::CWaylandHost& host, CEvent& changed);
+   ~CWebFilterLists() override;
+@@ -70,11 +90,21 @@ public:
+   ListState State(const std::string& name) const;
+ 
+   /*!
++   * \brief How far the stage a list is in has got; any thread
++   */
++  Progress GetProgress(const std::string& name) const;
++
++  /*!
+    * \brief The web client has prepared a list, or cannot
+    */
+   void OnPrepared(const std::string& name, bool prepared);
+ 
+   /*!
++   * \brief The web client reports how far it has prepared a list
++   */
++  void OnProgress(const std::string& name, Stage stage, uint64_t done, uint64_t total);
++
++  /*!
+    * \brief The web client is gone; the next one prepares the lists again
+    */
+   void ClientGone();
+@@ -102,6 +132,7 @@ private:
+   bool Track(const std::string& name);
+   bool FetchAll(bool all);
+   Result Fetch(const std::string& name, const std::string& url);
++  void SetProgress(const std::string& name, const Progress& progress);
+   bool Hand(const std::string& name);
+   void ArmClockChange();
+   Wakeup Wait(bool retry);
+@@ -120,6 +151,7 @@ private:
+   std::set<std::string> m_fetchFailed;
+   std::set<std::string> m_prepared;
+   std::set<std::string> m_prepareFailed;
++  std::map<std::string, Progress> m_progress;
+   bool m_started{false};
+ };
+ 
+--- a/xbmc/cores/WebPlayer/WebPlayer.cpp
++++ b/xbmc/cores/WebPlayer/WebPlayer.cpp
+@@ -184,6 +184,21 @@ FilterListWait NextFilterListWait(const
+   return wait;
+ }
+ 
++uint32_t FilterListStageMessage(uint32_t message, CWebFilterLists::Stage stage)
++{
++  switch (stage)
++  {
++    case CWebFilterLists::Stage::CONVERT:
++      // "Converting the content filter list {0:s}"
++      return 40271;
++    case CWebFilterLists::Stage::COMPILE:
++      // "Compiling the content filter list {0:s}"
++      return 40272;
++    default:
++      return message;
++  }
++}
++
+ // inputstreamhelper's Widevine check, run to its end
+ class CCdmCheck : public IRunnable
+ {
+@@ -971,7 +986,20 @@ bool CWebPlayer::AwaitFilterLists()
+       dialog->SetCanCancel(true);
+       dialog->Open();
+     }
+-    dialog->SetLine(0, CVariant{StringUtils::Format(localizeStrings.Get(wait.message), wait.list)});
++    const CWebFilterLists::Progress progress = m_manager->FilterListProgress(wait.list);
++    const uint32_t message = FilterListStageMessage(wait.message, progress.stage);
++    dialog->SetLine(0, CVariant{StringUtils::Format(localizeStrings.Get(message), wait.list)});
++    if (lists.size() > 1)
++    {
++      const auto position = std::distance(lists.begin(), lists.find(wait.list)) + 1;
++      // "List {0:d} of {1:d}"
++      const std::string count =
++          StringUtils::Format(localizeStrings.Get(40273), position, lists.size());
++      dialog->SetLine(1, CVariant{count});
++    }
++    dialog->ShowProgressBar(progress.total > 0);
++    if (progress.total > 0)
++      dialog->SetPercentage(static_cast<int>(progress.done * 100 / progress.total));
+     if (!dialog->WaitOnEvent(m_manager->FilterListsChanged()))
+       break;
+   }
+--- a/xbmc/platform/linux/waylandhost/WaylandHost.cpp
++++ b/xbmc/platform/linux/waylandhost/WaylandHost.cpp
+@@ -52,7 +52,7 @@ constexpr uint32_t XDG_WM_BASE_VERSION =
+ constexpr uint32_t LINUX_DMABUF_VERSION = 4;
+ constexpr uint32_t PRESENTATION_VERSION = 1;
+ constexpr uint32_t TEXT_INPUT_VERSION = 1;
+-constexpr uint32_t WEB_MANAGER_VERSION = 1;
++constexpr uint32_t WEB_MANAGER_VERSION = 2;
+ // kodi_web_manager_v1: a profile identifier is 1 to 255 bytes
+ constexpr size_t WEB_PROFILE_MAX = 255;
+ // a client blocked in teardown, e.g. on a stale network mount, is killed after this
+@@ -826,12 +826,23 @@ void WebManagerContentFilterListPrepared
+   HostOf(resource).OnWebFilterListPrepared(name, prepared != 0);
+ }
+ 
++void WebManagerContentFilterListProgress(wl_client*,
++                                         wl_resource* resource,
++                                         const char* name,
++                                         uint32_t stage,
++                                         uint32_t done,
++                                         uint32_t total)
++{
++  HostOf(resource).OnWebFilterListProgress(name, stage, done, total);
++}
++
+ const struct kodi_web_manager_v1_interface WEB_MANAGER_IMPL = {
+     DestroyResource,
+     WebManagerCreateView,
+     WebManagerReady,
+     WebManagerViewUnavailable,
+     WebManagerContentFilterListPrepared,
++    WebManagerContentFilterListProgress,
+ };
+ 
+ void WebManagerResourceDestroyed(wl_resource* resource)
+@@ -1545,6 +1556,14 @@ void CWaylandHost::OnWebFilterListPrepar
+   m_observer.OnWebFilterListPrepared(name, prepared);
+ }
+ 
++void CWaylandHost::OnWebFilterListProgress(const char* name,
++                                           uint32_t stage,
++                                           uint32_t done,
++                                           uint32_t total)
++{
++  m_observer.OnWebFilterListProgress(name, stage, done, total);
++}
++
+ void CWaylandHost::OnWebViewUrl(WebView& view, const char* url)
+ {
+   m_observer.OnWebViewUrl(view.profile, url);
+--- a/xbmc/platform/linux/waylandhost/WaylandHost.h
++++ b/xbmc/platform/linux/waylandhost/WaylandHost.h
+@@ -90,6 +90,12 @@ public:
+   virtual void OnWebViewCreated(const std::string& profile, CWaylandSurface& surface) {}
+   virtual void OnWebViewUnavailable(const std::string& profile, const std::string& message) {}
+   virtual void OnWebFilterListPrepared(const std::string& name, bool prepared) {}
++  virtual void OnWebFilterListProgress(const std::string& name,
++                                       uint32_t stage,
++                                       uint32_t done,
++                                       uint32_t total)
++  {
++  }
+   virtual void OnWebViewUrl(const std::string& profile, const std::string& url) {}
+   virtual void OnWebViewTitle(const std::string& profile, const std::string& title) {}
+   virtual void OnWebViewProgress(const std::string& profile, uint32_t percent) {}
+@@ -131,6 +137,12 @@ enum class WebViewError
+   CONFIG_FAILED,
+ };
+ 
++enum class WebFilterListStage
++{
++  CONVERT,
++  COMPILE,
++};
++
+ struct WaylandHostConfig
+ {
+   int32_t width{0};
+@@ -314,6 +326,7 @@ public:
+                        wl_resource* surfaceResource);
+   void OnWebViewUnavailable(const char* profile, const char* message);
+   void OnWebFilterListPrepared(const char* name, bool prepared);
++  void OnWebFilterListProgress(const char* name, uint32_t stage, uint32_t done, uint32_t total);
+   void OnWebViewUrl(WebView& view, const char* url);
+   void OnWebViewTitle(WebView& view, const char* title);
+   void OnWebViewFavicon(WebView& view, wl_resource* buffer);
+--- a/xbmc/platform/linux/waylandhost/protocol/kodi-web-v1.xml
++++ b/xbmc/platform/linux/waylandhost/protocol/kodi-web-v1.xml
+@@ -55,7 +55,7 @@
+     the protocol and interface names and resetting the interface version.
+   </description>
+ 
+-  <interface name="kodi_web_manager_v1" version="1">
++  <interface name="kodi_web_manager_v1" version="2">
+     <description summary="create and announce web views">
+       The global through which the browser announces itself and creates
+       views. A browser binds it once.
+@@ -203,6 +203,26 @@
+       </description>
+       <arg name="direction" type="uint" enum="layout_direction"/>
+     </event>
++
++    <enum name="content_filter_list_stage" since="2">
++      <entry name="convert" value="0" summary="the list is translated into the engine's rules"/>
++      <entry name="compile" value="1" summary="the engine compiles the rules"/>
++    </enum>
++
++    <request name="content_filter_list_progress" since="2">
++      <description summary="how far a shared content filter list is prepared">
++        The browser reports how much of a stage of preparing the list a
++        content_filter_list event handed it is done: done of total units
++        of work the stage counts, such as lines read or rules compiled.
++        The units belong to the stage and are not comparable across
++        stages. A stage may go unreported, and the outcome is still
++        reported with content_filter_list_prepared.
++      </description>
++      <arg name="name" type="string" summary="list identifier"/>
++      <arg name="stage" type="uint" enum="content_filter_list_stage"/>
++      <arg name="done" type="uint" summary="units of work done"/>
++      <arg name="total" type="uint" summary="units of work in the stage"/>
++    </request>
+   </interface>
+ 
+   <interface name="kodi_web_view_v1" version="1">

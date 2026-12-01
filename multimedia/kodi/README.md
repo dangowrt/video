@@ -77,7 +77,11 @@ them on the release tag:
   preferred), and the web apps with their Wayland host and web player
   last, `137` to `148` (xbmc/xbmc#30315), which needs `101` and `102`,
   and `132` and `133` for the same fallback of web video, followed by
-  `149` (YUV formats first in the web video format list).
+  `149` (YUV formats first in the web video format list) and `150` to
+  `152` (shared content filter lists: the last prepared generation kept
+  across an update, the preloaded web client started when a web app is
+  installed, and preparation progress in the waiting dialog, which needs
+  `kodi_web_manager_v1` version 2 of `kodi-webkit`).
 - `2xx`: changes kept downstream: LibreELEC's DRM_PRIME filter patches
   (`201`, `202`, see above), the per-add-on uplinks (`203` to `216`),
   LibreELEC's patch that keeps the target build from cross-building its
