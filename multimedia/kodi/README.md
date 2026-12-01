@@ -76,12 +76,15 @@ them on the release tag:
   filtered udev events), `136` (GBM: GUI plane without YUV formats
   preferred), and the web apps with their Wayland host and web player
   last, `137` to `148` (xbmc/xbmc#30315), which needs `101` and `102`,
-  and `132` and `133` for the same fallback of web video.
+  and `132` and `133` for the same fallback of web video, followed by
+  `149` (YUV formats first in the web video format list).
 - `2xx`: changes kept downstream: LibreELEC's DRM_PRIME filter patches
   (`201`, `202`, see above), the per-add-on uplinks (`203` to `216`),
   LibreELEC's patch that keeps the target build from cross-building its
-  own TexturePacker (`217`), and the add-ons the OpenWrt packages
-  install enabled on first start (`218`, `219`).
+  own TexturePacker (`217`), the add-ons the OpenWrt packages install
+  enabled on first start (`218`, `219`), and the AFBC layouts of the
+  video plane passed to the V4L2 Request decoder (`220`), which needs
+  the `drm_formats` option of the packages feed's `ffmpeg`.
 
 ## libdvdread / libdvdnav
 
