@@ -76,7 +76,7 @@ Signed-off-by: Daniel Golle <daniel@makrotopia.org>
  } // namespace
  
  CDRMUtils::~CDRMUtils()
-@@ -368,6 +392,78 @@ bool CDRMUtils::FindVideoAndGuiPlane(uin
+@@ -374,6 +398,78 @@ bool CDRMUtils::FindVideoAndGuiPlane(uin
    return false;
  }
  
