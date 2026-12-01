@@ -37,11 +37,11 @@ Signed-off-by: Daniel Golle <daniel@makrotopia.org>
  xbmc/cores/WebPlayer/WebClientManager.h       |  27 ++
  xbmc/cores/WebPlayer/WebFilterLists.cpp       | 437 ++++++++++++++++++
  xbmc/cores/WebPlayer/WebFilterLists.h         | 127 +++++
- xbmc/cores/WebPlayer/WebPlayer.cpp            |  91 +++-
+ xbmc/cores/WebPlayer/WebPlayer.cpp            |  87 +++-
  xbmc/cores/WebPlayer/WebPlayer.h              |   1 +
  xbmc/settings/AdvancedSettings.cpp            |  20 +
  xbmc/settings/AdvancedSettings.h              |   3 +
- 12 files changed, 848 insertions(+), 4 deletions(-)
+ 12 files changed, 844 insertions(+), 4 deletions(-)
  create mode 100644 system/contentfilterlists.xml
  create mode 100644 xbmc/cores/WebPlayer/WebFilterLists.cpp
  create mode 100644 xbmc/cores/WebPlayer/WebFilterLists.h
@@ -953,18 +953,7 @@ Signed-off-by: Daniel Golle <daniel@makrotopia.org>
  #include "guilib/GUIComponent.h"
  #include "guilib/GUIWindowManager.h"
  #include "guilib/WindowIDs.h"
-@@ -28,6 +29,10 @@
- #include "input/touch/generic/GenericTouchInputHandler.h"
- #include "kodi-web-video.h"
- #include "messaging/ApplicationMessenger.h"
-+#include "resources/LocalizeStrings.h"
-+#include "resources/ResourcesComponent.h"
-+#include "utils/StringUtils.h"
-+#include "utils/Variant.h"
- #include "utils/log.h"
- #include "windowing/GraphicContext.h"
- #include "windowing/WinSystem.h"
-@@ -135,6 +140,40 @@ AVColorTransferCharacteristic TransferOf
+@@ -211,6 +212,40 @@ AVColorTransferCharacteristic TransferOf
    }
  }
  
@@ -1005,7 +994,7 @@ Signed-off-by: Daniel Golle <daniel@makrotopia.org>
  } // unnamed namespace
  
  CWebPlayer::CWebPlayer(IPlayerCallback& callback)
-@@ -191,7 +230,7 @@ bool CWebPlayer::OpenFile(const CFileIte
+@@ -267,7 +302,7 @@ bool CWebPlayer::OpenFile(const CFileIte
    m_openFailed = false;
    playLock.unlock();
  
@@ -1014,7 +1003,7 @@ Signed-off-by: Daniel Golle <daniel@makrotopia.org>
    {
      playLock.lock();
      m_opening = false;
-@@ -845,12 +884,62 @@ bool CWebPlayer::ConfigureRenderer(const
+@@ -980,12 +1015,62 @@ bool CWebPlayer::ConfigureRenderer(const
    return true;
  }
  
@@ -1079,7 +1068,7 @@ Signed-off-by: Daniel Golle <daniel@makrotopia.org>
    if (!m_playing.exchange(false))
 --- a/xbmc/cores/WebPlayer/WebPlayer.h
 +++ b/xbmc/cores/WebPlayer/WebPlayer.h
-@@ -141,6 +141,7 @@ private:
+@@ -148,6 +148,7 @@ private:
    bool InputWakesDisplay() const;
    bool DisplayAsleep() const;
    void StopFromClient(bool error = false);

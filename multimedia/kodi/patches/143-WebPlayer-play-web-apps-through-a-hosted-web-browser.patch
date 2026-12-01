@@ -63,6 +63,13 @@ video does: with the GLES method the browser gets no video socket and
 pages draw their video, and a change of the method restarts an idle
 browser, or the browser once its web app closes.
 
+Screenshots show the page as it is on screen: a composite capture adds
+the video and the page from their planes under the GUI, in the order
+the display stacks them. GUI.TakeScreenshot and the TakeScreenshot
+builtin also capture the page of the running web app alone, as "web",
+with straight alpha where the page is transparent; the JSON-RPC API
+version goes to 13.2001.0.
+
 Web apps are a new add-on type, kodi.webapp: a manifest names the start
 URL, user agent, user scripts and content filters of the app, whose
 profile is the add-on id, and the viewport a TV edition is written for,
@@ -113,10 +120,10 @@ Signed-off-by: Daniel Golle <daniel@makrotopia.org>
  xbmc/cores/WebPlayer/WebAudioServer.h         |  136 ++
  xbmc/cores/WebPlayer/WebClientManager.cpp     | 1110 +++++++++++++++++
  xbmc/cores/WebPlayer/WebClientManager.h       |  266 ++++
- xbmc/cores/WebPlayer/WebLayerBridge.cpp       |  243 ++++
- xbmc/cores/WebPlayer/WebLayerBridge.h         |   94 ++
- xbmc/cores/WebPlayer/WebPlayer.cpp            |  895 +++++++++++++
- xbmc/cores/WebPlayer/WebPlayer.h              |  190 +++
+ xbmc/cores/WebPlayer/WebLayerBridge.cpp       |  273 ++++
+ xbmc/cores/WebPlayer/WebLayerBridge.h         |   97 ++
+ xbmc/cores/WebPlayer/WebPlayer.cpp            | 1030 +++++++++++++++
+ xbmc/cores/WebPlayer/WebPlayer.h              |  197 +++
  xbmc/cores/WebPlayer/WebPlayerDefs.h          |   31 +
  xbmc/cores/WebPlayer/WebVideoBuffer.cpp       |  112 ++
  xbmc/cores/WebPlayer/WebVideoBuffer.h         |   68 +
@@ -135,13 +142,19 @@ Signed-off-by: Daniel Golle <daniel@makrotopia.org>
  xbmc/input/InputManager.cpp                   |    3 +-
  xbmc/input/WindowTranslator.cpp               |    4 +
  xbmc/interfaces/builtins/AddonBuiltins.cpp    |   40 +
+ xbmc/interfaces/builtins/GUIBuiltins.cpp      |   38 +-
+ xbmc/interfaces/json-rpc/GUIOperations.cpp    |   15 +-
+ xbmc/interfaces/json-rpc/schema/methods.json  |    5 +-
+ xbmc/interfaces/json-rpc/schema/version.txt   |    2 +-
+ xbmc/rendering/capture/CaptureTypes.h         |    4 +-
  xbmc/settings/SettingConditions.cpp           |    3 +
  xbmc/settings/Settings.h                      |    4 +
  xbmc/utils/DMAHeapBufferObject.cpp            |    5 +-
  xbmc/utils/DMAHeapBufferObject.h              |    4 +
  xbmc/utils/ExecString.cpp                     |    2 +
+ xbmc/utils/Screenshot.cpp                     |    6 +-
  xbmc/windows/GUIMediaWindow.cpp               |    9 +
- 65 files changed, 6438 insertions(+), 31 deletions(-)
+ 71 files changed, 6654 insertions(+), 60 deletions(-)
  create mode 100644 addons/kodi.webapp/addon.xml
  create mode 100644 addons/skin.estuary/xml/DialogWebKeyboard.xml
  create mode 100644 addons/skin.estuary/xml/DialogWebOSD.xml
@@ -4309,7 +4322,7 @@ Signed-off-by: Daniel Golle <daniel@makrotopia.org>
 +} // namespace KODI
 --- /dev/null
 +++ b/xbmc/cores/WebPlayer/WebLayerBridge.cpp
-@@ -0,0 +1,243 @@
+@@ -0,0 +1,273 @@
 +/*
 + *  Copyright (C) 2026 Team Kodi
 + *  This file is part of Kodi - https://kodi.tv
@@ -4321,6 +4334,7 @@ Signed-off-by: Daniel Golle <daniel@makrotopia.org>
 +#include "WebLayerBridge.h"
 +
 +#include "cores/VideoPlayer/Buffers/VideoBufferDRMPRIME.h"
++#include "rendering/capture/CaptureComposite.h"
 +#include "utils/log.h"
 +#include "windowing/gbm/drm/DRMAtomic.h"
 +
@@ -4553,9 +4567,38 @@ Signed-off-by: Daniel Golle <daniel@makrotopia.org>
 +  m_DRM->AddProperty(m_plane, "FB_ID", 0);
 +  m_DRM->AddProperty(m_plane, "CRTC_ID", 0);
 +}
++
++bool CWebLayerBridge::CaptureLayers(const RENDERING::CAPTURE::CaptureResult& screen,
++                                    std::vector<RENDERING::CAPTURE::CaptureLayer>& layers)
++{
++  if (!CVideoLayerBridgeDRMPRIME::CaptureLayers(screen, layers))
++    return false;
++
++  CVideoBufferDRMPRIME* page = ShownPage();
++  if (!page)
++    return true;
++
++  const RESOLUTION_INFO mode = m_DRM->GetCurrentMode();
++  const CRect screenRect(0.0f, 0.0f, static_cast<float>(mode.iScreenWidth),
++                         static_cast<float>(mode.iScreenHeight));
++  const bool captured =
++      CaptureLayer(page, screenRect, RENDERING::CAPTURE::CaptureFormat::BGRA8, screen, layers);
++  page->Release();
++  return captured;
++}
++
++CVideoBufferDRMPRIME* CWebLayerBridge::ShownPage()
++{
++  std::unique_lock lock(m_lock);
++  if (!m_page || !m_plane)
++    return nullptr;
++
++  m_page->Acquire();
++  return m_page;
++}
 --- /dev/null
 +++ b/xbmc/cores/WebPlayer/WebLayerBridge.h
-@@ -0,0 +1,94 @@
+@@ -0,0 +1,97 @@
 +/*
 + *  Copyright (C) 2026 Team Kodi
 + *  This file is part of Kodi - https://kodi.tv
@@ -4602,6 +4645,8 @@ Signed-off-by: Daniel Golle <daniel@makrotopia.org>
 +  void Disable() override;
 +  void SetVideoPlane(CVideoBufferDRMPRIME* buffer, const CRect& destRect) override;
 +  void UpdateVideoPlane() override;
++  bool CaptureLayers(const RENDERING::CAPTURE::CaptureResult& screen,
++                     std::vector<RENDERING::CAPTURE::CaptureLayer>& layers) override;
 +
 +  /*!
 +   * \brief Show the page on the overlay plane from the next flip on; takes
@@ -4628,6 +4673,7 @@ Signed-off-by: Daniel Golle <daniel@makrotopia.org>
 +  void ShowPage();
 +  bool StackPage();
 +  void HidePage();
++  CVideoBufferDRMPRIME* ShownPage();
 +
 +  CVideoBufferDRMPRIME* m_video{nullptr};
 +
@@ -4652,7 +4698,7 @@ Signed-off-by: Daniel Golle <daniel@makrotopia.org>
 +} // namespace KODI
 --- /dev/null
 +++ b/xbmc/cores/WebPlayer/WebPlayer.cpp
-@@ -0,0 +1,895 @@
+@@ -0,0 +1,1030 @@
 +/*
 + *  Copyright (C) 2026 Team Kodi
 + *  This file is part of Kodi - https://kodi.tv
@@ -4683,6 +4729,15 @@ Signed-off-by: Daniel Golle <daniel@makrotopia.org>
 +#include "input/touch/generic/GenericTouchInputHandler.h"
 +#include "kodi-web-video.h"
 +#include "messaging/ApplicationMessenger.h"
++#include "rendering/capture/CapturePixels.h"
++#include "rendering/capture/CaptureRequest.h"
++#include "rendering/capture/CaptureService.h"
++#include "resources/LocalizeStrings.h"
++#include "resources/ResourcesComponent.h"
++#include "threads/IRunnable.h"
++#include "utils/StringUtils.h"
++#include "utils/URIUtils.h"
++#include "utils/Variant.h"
 +#include "utils/log.h"
 +#include "windowing/GraphicContext.h"
 +#include "windowing/WinSystem.h"
@@ -4690,12 +4745,17 @@ Signed-off-by: Daniel Golle <daniel@makrotopia.org>
 +#include "platform/linux/waylandhost/WaylandBuffer.h"
 +#include "platform/linux/waylandhost/WaylandSurface.h"
 +
++#if defined(HAS_GLES)
++#include "cores/VideoPlayer/VideoRenderers/HwDecRender/DRMPRIMECaptureGLES.h"
++#endif
++
 +#if defined(HAVE_GBM) && defined(HAS_GLES)
 +#include "WebLayerBridge.h"
 +#include "windowing/gbm/WinSystemGbm.h"
 +#include "windowing/gbm/drm/DRMAtomic.h"
 +#endif
 +
++#include <algorithm>
 +#include <cmath>
 +#include <mutex>
 +
@@ -4708,6 +4768,68 @@ Signed-off-by: Daniel Golle <daniel@makrotopia.org>
 +{
 +
 +constexpr int RENDER_BUFFERS = 3;
++
++void UnpremultiplyRow(const uint8_t* src, uint8_t* dst, unsigned int width)
++{
++  for (unsigned int x = 0; x < width; ++x, src += 4, dst += 4)
++  {
++    const unsigned int alpha = src[3];
++    for (unsigned int channel = 0; channel < 3; ++channel)
++      dst[channel] =
++          alpha ? static_cast<uint8_t>(std::min(255U, (src[channel] * 255U + alpha / 2) / alpha))
++                : 0;
++    dst[3] = src[3];
++  }
++}
++
++// Wayland buffers carry premultiplied alpha, image files straight alpha
++class CStraightAlphaPixels : public KODI::RENDERING::CAPTURE::ICapturePixels
++{
++public:
++  explicit CStraightAlphaPixels(KODI::RENDERING::CAPTURE::CaptureResult capture)
++    : m_capture(std::move(capture))
++  {
++  }
++
++  const uint8_t* Lock() override
++  {
++    std::call_once(m_once, [this] { Convert(); });
++    return m_pixels.get();
++  }
++
++private:
++  void Convert()
++  {
++    using namespace KODI::RENDERING::CAPTURE;
++
++    CScopedCapturePixels lock(*m_capture.pixels);
++    if (!lock.data())
++      return;
++
++    const uint8_t* src0 = CaptureSrcRow0(lock.data(), m_capture.stride, m_capture.height);
++    const size_t row = static_cast<size_t>(m_capture.width) * 4;
++    auto pixels = std::make_unique<uint8_t[]>(row * m_capture.height);
++    for (unsigned int y = 0; y < m_capture.height; ++y)
++      UnpremultiplyRow(src0 + static_cast<ptrdiff_t>(y) * m_capture.stride, pixels.get() + y * row,
++                       m_capture.width);
++    m_pixels = std::move(pixels);
++  }
++
++  KODI::RENDERING::CAPTURE::CaptureResult m_capture;
++  std::once_flag m_once;
++  std::unique_ptr<uint8_t[]> m_pixels;
++};
++
++bool CapturePage(CVideoBufferDRMPRIME* page,
++                 const KODI::RENDERING::CAPTURE::CaptureSpec& spec,
++                 KODI::RENDERING::CAPTURE::CaptureResult& result)
++{
++#if defined(HAS_GLES)
++  return page && CaptureDRMPRIMEVideo(page, spec, result);
++#else
++  return false;
++#endif
++}
 +
 +// The web window's keymap section claims keys for Kodi outright. Of the
 +// others, a key bound globally to a Kodi command or to the volume stays
@@ -4941,6 +5063,55 @@ Signed-off-by: Daniel Golle <daniel@makrotopia.org>
 +void CWebPlayer::Render(bool clear, uint32_t alpha, bool gui)
 +{
 +  m_renderManager.Render(clear, 0, alpha, gui);
++  ServiceWebCaptures();
++}
++
++bool CWebPlayer::CompositeVideoCapture(RENDERING::CAPTURE::CaptureResult& result)
++{
++  return m_renderManager.CompositeVideoCapture(result);
++}
++
++CWebVideoBuffer* CWebPlayer::LatestPage()
++{
++  std::unique_lock lock(m_frameLock);
++  if (!m_page || !m_pool)
++    return nullptr;
++
++  m_page->Lock();
++  return PageBuffer(m_page);
++}
++
++void CWebPlayer::ServiceWebCaptures()
++{
++  using namespace RENDERING::CAPTURE;
++
++  const auto captureService = CServiceBroker::GetCaptureService();
++  if (!captureService)
++    return;
++
++  const auto requests = captureService->TakeActive(CaptureContent::WEB);
++  if (requests.empty())
++    return;
++
++  CWebVideoBuffer* page = LatestPage();
++  for (const auto& request : requests)
++  {
++    CaptureResult result;
++    if (!CapturePage(page, request->spec, result))
++    {
++      captureService->Fail(request);
++      continue;
++    }
++    result.content = CaptureContent::WEB;
++    if (result.format == AV_PIX_FMT_RGBA || result.format == AV_PIX_FMT_BGRA)
++    {
++      result.pixels = std::make_shared<CStraightAlphaPixels>(result);
++      result.stride = static_cast<int>(result.width * 4);
++    }
++    captureService->Complete(request, std::move(result));
++  }
++  if (page)
++    page->Release();
 +}
 +
 +void CWebPlayer::FlushRenderer()
@@ -5336,9 +5507,7 @@ Signed-off-by: Daniel Golle <daniel@makrotopia.org>
 +  KeepPage(buffer);
 +  if (m_videoFrames && m_bridge)
 +  {
-+    auto* page = static_cast<CWebVideoBuffer*>(m_pool->Get());
-+    page->SetBuffer(std::move(buffer));
-+    m_bridge->SetPage(page);
++    m_bridge->SetPage(PageBuffer(std::move(buffer)));
 +    return;
 +  }
 +
@@ -5354,12 +5523,12 @@ Signed-off-by: Daniel Golle <daniel@makrotopia.org>
 +  m_page = buffer;
 +}
 +
-+void CWebPlayer::ShowPage(std::shared_ptr<CWaylandBuffer> buffer)
++// a page from the pool, described as a picture; takes over the caller's lock of the buffer
++CWebVideoBuffer* CWebPlayer::PagePicture(std::shared_ptr<CWaylandBuffer> buffer,
++                                         VideoPicture& picture)
 +{
 +  auto* videoBuffer = static_cast<CWebVideoBuffer*>(m_pool->Get());
-+  videoBuffer->SetBuffer(buffer);
 +
-+  VideoPicture picture;
 +  picture.Reset();
 +  picture.videoBuffer = videoBuffer;
 +  picture.iWidth = buffer->GetWidth();
@@ -5374,7 +5543,21 @@ Signed-off-by: Daniel Golle <daniel@makrotopia.org>
 +  picture.chroma_position = AVCHROMA_LOC_UNSPECIFIED;
 +  picture.pts = m_clock.GetClock();
 +  picture.dts = DVD_NOPTS_VALUE;
++  videoBuffer->SetBuffer(std::move(buffer));
 +  videoBuffer->SetPictureParams(picture);
++  return videoBuffer;
++}
++
++CWebVideoBuffer* CWebPlayer::PageBuffer(std::shared_ptr<CWaylandBuffer> buffer)
++{
++  VideoPicture picture;
++  return PagePicture(std::move(buffer), picture);
++}
++
++void CWebPlayer::ShowPage(std::shared_ptr<CWaylandBuffer> buffer)
++{
++  VideoPicture picture;
++  PagePicture(std::move(buffer), picture);
 +  ShowPicture(picture);
 +}
 +
@@ -5394,9 +5577,7 @@ Signed-off-by: Daniel Golle <daniel@makrotopia.org>
 +    if (m_page)
 +    {
 +      m_page->Lock();
-+      auto* page = static_cast<CWebVideoBuffer*>(m_pool->Get());
-+      page->SetBuffer(m_page);
-+      m_bridge->SetPage(page);
++      m_bridge->SetPage(PageBuffer(m_page));
 +    }
 +  }
 +
@@ -5550,7 +5731,7 @@ Signed-off-by: Daniel Golle <daniel@makrotopia.org>
 +}
 --- /dev/null
 +++ b/xbmc/cores/WebPlayer/WebPlayer.h
-@@ -0,0 +1,190 @@
+@@ -0,0 +1,197 @@
 +/*
 + *  Copyright (C) 2026 Team Kodi
 + *  This file is part of Kodi - https://kodi.tv
@@ -5584,6 +5765,7 @@ Signed-off-by: Daniel Golle <daniel@makrotopia.org>
 +{
 +
 +class CWebLayerBridge;
++class CWebVideoBuffer;
 +class CWebVideoBufferPool;
 +
 +/*!
@@ -5620,6 +5802,7 @@ Signed-off-by: Daniel Golle <daniel@makrotopia.org>
 +  void Seek(bool bPlus = true, bool bLargeStep = false, bool bChapterOverride = false) override {}
 +  void SetSpeed(float speed) override {}
 +  void Render(bool clear, uint32_t alpha = 255, bool gui = true) override;
++  bool CompositeVideoCapture(RENDERING::CAPTURE::CaptureResult& result) override;
 +  void FlushRenderer() override;
 +  void SetRenderViewMode(int mode, float zoom, float par, float shift, bool stretch) override;
 +  float GetRenderAspectRatio() const override;
@@ -5687,7 +5870,12 @@ Signed-off-by: Daniel Golle <daniel@makrotopia.org>
 +private:
 +  bool ConfigureRenderer(const VideoPicture& picture);
 +  void ShowPicture(VideoPicture& picture);
++  CWebVideoBuffer* PagePicture(std::shared_ptr<WAYLANDHOST::CWaylandBuffer> buffer,
++                               VideoPicture& picture);
++  CWebVideoBuffer* PageBuffer(std::shared_ptr<WAYLANDHOST::CWaylandBuffer> buffer);
 +  void ShowPage(std::shared_ptr<WAYLANDHOST::CWaylandBuffer> buffer);
++  CWebVideoBuffer* LatestPage();
++  void ServiceWebCaptures();
 +  void KeepPage(const std::shared_ptr<WAYLANDHOST::CWaylandBuffer>& buffer);
 +  void UpdateInputRouting();
 +  void UpdateVisibility();
@@ -7218,6 +7406,147 @@ Signed-off-by: Daniel Golle <daniel@makrotopia.org>
      else if (CServiceBroker::GetAddonMgr().GetAddon(addonid, addon, AddonType::GAMEDLL,
                                                      OnlyEnabled::CHOICE_YES))
      {
+--- a/xbmc/interfaces/builtins/GUIBuiltins.cpp
++++ b/xbmc/interfaces/builtins/GUIBuiltins.cpp
+@@ -368,36 +368,40 @@ static int RefreshRSS(const std::vector<
+ /*! \brief Take a screenshot.
+  *  \param params The parameters.
+  *  \details params[0] = URL to save file to. Blank to use default.
+- *           Any parameter may be "video" for a video-only screenshot.
++ *           Any parameter may be "video" for a video-only screenshot, or "web" for
++ *           the page of the running web app.
+  */
+ static int Screenshot(const std::vector<std::string>& params)
+ {
++  using KODI::RENDERING::CAPTURE::CaptureContent;
++
+   std::string strSaveToPath;
+-  bool video = false;
++  auto content = CaptureContent::COMPOSITE;
+   for (const std::string& param : params)
+   {
+     if (StringUtils::EqualsNoCase(param, "sync"))
+       CLog::Log(LOGERROR, "TakeScreenshot: the 'sync' parameter was removed; "
+                           "the screenshot is written asynchronously");
+     else if (StringUtils::EqualsNoCase(param, "video"))
+-      video = true;
++      content = CaptureContent::VIDEO;
++    else if (StringUtils::EqualsNoCase(param, "web"))
++      content = CaptureContent::WEB;
+     else if (strSaveToPath.empty())
+       strSaveToPath = param;
+   }
+ 
+-  const auto content = video ? KODI::RENDERING::CAPTURE::CaptureContent::VIDEO
+-                             : KODI::RENDERING::CAPTURE::CaptureContent::COMPOSITE;
+-
+-  if (video)
++  // a video-only or web capture has nothing to read when no video or web app is rendering
++  const auto& components = CServiceBroker::GetAppComponents();
++  const auto appPlayer = components.GetComponent<CApplicationPlayer>();
++  if (content == CaptureContent::VIDEO && !appPlayer->IsRenderingVideo())
+   {
+-    // a video-only capture has nothing to read when no video is rendering
+-    const auto& components = CServiceBroker::GetAppComponents();
+-    const auto appPlayer = components.GetComponent<CApplicationPlayer>();
+-    if (!appPlayer->IsRenderingVideo())
+-    {
+-      CLog::Log(LOGWARNING, "TakeScreenshot(video) with no video rendering");
+-      return 0;
+-    }
++    CLog::Log(LOGWARNING, "TakeScreenshot(video) with no video rendering");
++    return 0;
++  }
++  if (content == CaptureContent::WEB && !appPlayer->IsWebPlaying())
++  {
++    CLog::Log(LOGWARNING, "TakeScreenshot(web) with no web app playing");
++    return 0;
+   }
+ 
+   if (!strSaveToPath.empty())
+@@ -651,12 +655,14 @@ static int ToggleDirty(const std::vector
+ ///     @param[in] ident                 Stereo mode identifier.
+ ///   }
+ ///   \table_row2_l{
+-///     <b>`TakeScreenshot(url[\,video])`</b>
++///     <b>`TakeScreenshot(url[\,video|web])`</b>
+ ///     ,
+ ///     Takes a Screenshot
+ ///     @param[in] url                   URL to save file to. Blank to use default.
+ ///     @param[in] video                 Add "video" to capture the video frame only\,
+ ///     without GUI\, OSD or subtitles (optional).
++///     @param[in] web                   Add "web" to capture the page of the running
++///     web app only\, with its transparency (optional).
+ ///   }
+ ///   \table_row2_l{
+ ///     <b>`ToggleDirtyRegionVisualization`</b>
+--- a/xbmc/interfaces/json-rpc/GUIOperations.cpp
++++ b/xbmc/interfaces/json-rpc/GUIOperations.cpp
+@@ -153,16 +153,17 @@ JSONRPC_STATUS CGUIOperations::TakeScree
+ 
+   const std::string content = parameterObject["content"].asString();
+ 
+-  if (content == "video" || content == "both")
+-  {
+-    const auto& components = CServiceBroker::GetAppComponents();
+-    const auto appPlayer = components.GetComponent<CApplicationPlayer>();
+-    if (!appPlayer->IsRenderingVideo())
+-      return FailedToExecute;
+-  }
++  const auto& components = CServiceBroker::GetAppComponents();
++  const auto appPlayer = components.GetComponent<CApplicationPlayer>();
++  if ((content == "video" || content == "both") && !appPlayer->IsRenderingVideo())
++    return FailedToExecute;
++  if (content == "web" && !appPlayer->IsWebPlaying())
++    return FailedToExecute;
+ 
+   if (content == "video")
+     CScreenShot::TakeScreenshot(CaptureContent::VIDEO);
++  else if (content == "web")
++    CScreenShot::TakeScreenshot(CaptureContent::WEB);
+   else if (content == "both")
+     CScreenShot::TakeScreenshotBoth();
+   else
+--- a/xbmc/interfaces/json-rpc/schema/methods.json
++++ b/xbmc/interfaces/json-rpc/schema/methods.json
+@@ -5618,11 +5618,12 @@
+         "enum": [
+           "composite",
+           "video",
+-          "both"
++          "both",
++          "web"
+         ],
+         "default": "composite",
+         "description":
+-            "composite captures the full display output, video only the video frame, both writes two files, the video frame and the full composite, from the same rendered frame. Files are written asynchronously; the method acknowledges the request and does not wait for the write."
++            "composite captures the full display output, video only the video frame, both writes two files, the video frame and the full composite, from the same rendered frame, web only the page of the running web app, with its transparency. Files are written asynchronously; the method acknowledges the request and does not wait for the write."
+       }
+     ],
+     "returns": "string"
+--- a/xbmc/interfaces/json-rpc/schema/version.txt
++++ b/xbmc/interfaces/json-rpc/schema/version.txt
+@@ -1 +1 @@
+-JSONRPC_VERSION 13.2000.0
++JSONRPC_VERSION 13.2001.0
+--- a/xbmc/rendering/capture/CaptureTypes.h
++++ b/xbmc/rendering/capture/CaptureTypes.h
+@@ -38,12 +38,14 @@ namespace CAPTURE
+ //!   compositing, before the swap.
+ //! VIDEO is served by the first, COMPOSITE by the second, and BOTH by each in
+ //! turn in one frame, yielding a video-only and a composite capture told apart
+-//! by CaptureResult::content.
++//! by CaptureResult::content. WEB is served by the web player as it renders: the
++//! page of the running web app alone, its transparency kept as straight alpha.
+ enum class CaptureContent
+ {
+   COMPOSITE,
+   VIDEO,
+   BOTH,
++  WEB,
+ };
+ 
+ enum class CaptureCadence
 --- a/xbmc/settings/SettingConditions.cpp
 +++ b/xbmc/settings/SettingConditions.cpp
 @@ -397,6 +397,9 @@ void CSettingConditions::Initialize()
@@ -7295,6 +7624,21 @@ Signed-off-by: Daniel Golle <daniel@makrotopia.org>
    else if (item.IsAndroidApp() && item.GetPath().size() > 26) // androidapp://sources/apps/<foo>
      Build("StartAndroidActivity", {StringUtils::Paramify(item.GetPath().substr(26))});
    else // assume a media file
+--- a/xbmc/utils/Screenshot.cpp
++++ b/xbmc/utils/Screenshot.cpp
+@@ -82,8 +82,10 @@ void WriteCapture(const KODI::RENDERING:
+     return;
+   }
+ 
+-  // OPAQUE: the encoder drops the framebuffer alpha through an X-variant source
+-  const unsigned int format = CaptureXbFormat(result.format) | XB_FMT_OPAQUE;
++  // OPAQUE: the encoder drops the framebuffer alpha through an X-variant source;
++  // a web page's alpha is where the video below it shows through
++  const unsigned int format =
++      CaptureXbFormat(result.format) | (result.content == CaptureContent::WEB ? 0 : XB_FMT_OPAQUE);
+   const uint8_t* src0 = CaptureSrcRow0(lock.data(), result.stride, result.height);
+ 
+   if (!CPicture::CreateThumbnailFromSurface(src0, result.width, result.height,
 --- a/xbmc/windows/GUIMediaWindow.cpp
 +++ b/xbmc/windows/GUIMediaWindow.cpp
 @@ -59,6 +59,7 @@

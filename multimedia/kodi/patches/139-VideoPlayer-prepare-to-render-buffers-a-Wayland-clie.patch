@@ -17,18 +17,20 @@ A video layer bridge derived from CVideoLayerBridgeDRMPRIME creates
 framebuffers for buffers of its own with the same conversion from a
 buffer's descriptor. The plane renderer is created anew when the DRM
 format or modifier of the buffers changes, so that it picks a video
-plane which scans out the new layout.
+plane which scans out the new layout. A capture of a buffer on a plane
+copies its alpha, as a client's buffers carry one.
 
 Signed-off-by: Daniel Golle <daniel@makrotopia.org>
 ---
  cmake/modules/FindWaylandServer.cmake         | 81 +++++++++++++++++++
  cmake/platform/linux/gbm.cmake                |  2 +-
  cmake/platform/linux/wayland.cmake            |  2 +-
+ .../HwDecRender/DRMPRIMECaptureGLES.cpp       |  4 +
  .../HwDecRender/RendererDRMPRIME.cpp          | 56 ++++++++-----
  .../HwDecRender/RendererDRMPRIME.h            |  2 +
  .../HwDecRender/RendererDRMPRIMEGLES.cpp      |  4 -
  .../HwDecRender/VideoLayerBridgeDRMPRIME.h    |  9 ++-
- 7 files changed, 124 insertions(+), 32 deletions(-)
+ 8 files changed, 128 insertions(+), 32 deletions(-)
  create mode 100644 cmake/modules/FindWaylandServer.cmake
 
 --- /dev/null
@@ -133,9 +135,36 @@ Signed-off-by: Daniel Golle <daniel@makrotopia.org>
  
  if(APP_RENDER_SYSTEM STREQUAL "gl")
    list(APPEND PLATFORM_REQUIRED_DEPS OpenGl EGL)
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/DRMPRIMECaptureGLES.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/DRMPRIMECaptureGLES.cpp
+@@ -66,6 +66,7 @@ bool CaptureDRMPRIMEVideo(CVideoBufferDR
+   GLint prevViewport[4] = {};
+   glGetIntegerv(GL_VIEWPORT, prevViewport);
+   const GLboolean prevScissor = glIsEnabled(GL_SCISSOR_TEST);
++  const GLboolean prevBlend = glIsEnabled(GL_BLEND);
+ 
+   GLuint fbo = 0;
+   GLuint fboTexture = 0;
+@@ -95,6 +96,7 @@ bool CaptureDRMPRIMEVideo(CVideoBufferDR
+   {
+     glViewport(0, 0, static_cast<GLsizei>(width), static_cast<GLsizei>(height));
+     glDisable(GL_SCISSOR_TEST); // no stale GUI clip on the capture draw
++    glDisable(GL_BLEND); // the buffer's alpha is copied, not blended into the empty FBO
+ 
+     glMatrixModview.Push();
+     glMatrixModview->LoadIdentity();
+@@ -141,6 +143,8 @@ bool CaptureDRMPRIMEVideo(CVideoBufferDR
+   glViewport(prevViewport[0], prevViewport[1], prevViewport[2], prevViewport[3]);
+   if (prevScissor)
+     glEnable(GL_SCISSOR_TEST);
++  if (prevBlend)
++    glEnable(GL_BLEND);
+   glDeleteFramebuffers(1, &fbo);
+   glDeleteTextures(1, &fboTexture);
+   texture.Reset();
 --- a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIME.cpp
 +++ b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIME.cpp
-@@ -26,6 +26,27 @@
+@@ -27,6 +27,27 @@
  
  using namespace KODI::WINDOWING::GBM;
  
@@ -163,7 +192,7 @@ Signed-off-by: Daniel Golle <daniel@makrotopia.org>
  CRendererDRMPRIME::~CRendererDRMPRIME()
  {
    Flush(false);
-@@ -42,15 +63,9 @@ CRendererDRMPRIME::~CRendererDRMPRIME()
+@@ -43,15 +64,9 @@ CRendererDRMPRIME::~CRendererDRMPRIME()
  CBaseRenderer* CRendererDRMPRIME::Create(CVideoBuffer* buffer)
  {
    auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
@@ -181,7 +210,7 @@ Signed-off-by: Daniel Golle <daniel@makrotopia.org>
      auto winSystem = static_cast<CWinSystemGbm*>(CServiceBroker::GetWinSystem());
      if (!winSystem)
        return nullptr;
-@@ -59,24 +74,14 @@ CBaseRenderer* CRendererDRMPRIME::Create
+@@ -60,24 +75,14 @@ CBaseRenderer* CRendererDRMPRIME::Create
      if (!drm)
        return nullptr;
  
@@ -209,7 +238,7 @@ Signed-off-by: Daniel Golle <daniel@makrotopia.org>
      auto gui = drm->GetGuiPlane();
      if (!gui)
        return nullptr;
-@@ -112,6 +117,9 @@ void CRendererDRMPRIME::Register()
+@@ -113,6 +118,9 @@ void CRendererDRMPRIME::Register()
  bool CRendererDRMPRIME::Configure(const VideoPicture& picture, float fps, unsigned int orientation)
  {
    m_format = picture.videoBuffer->GetFormat();
@@ -219,7 +248,7 @@ Signed-off-by: Daniel Golle <daniel@makrotopia.org>
    m_sourceWidth = picture.iWidth;
    m_sourceHeight = picture.iHeight;
    m_renderOrientation = orientation;
-@@ -283,7 +291,11 @@ bool CRendererDRMPRIME::ConfigChanged(co
+@@ -299,7 +307,11 @@ bool CRendererDRMPRIME::ConfigChanged(co
    if (m_planeRefused)
      return true;
  
@@ -234,7 +263,7 @@ Signed-off-by: Daniel Golle <daniel@makrotopia.org>
  bool CRendererDRMPRIME::Supports(ERENDERFEATURE feature) const
 --- a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIME.h
 +++ b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIME.h
-@@ -53,6 +53,8 @@ protected:
+@@ -54,6 +54,8 @@ protected:
  private:
    bool m_bConfigured = false;
    int m_iLastRenderBuffer = -1;
@@ -258,10 +287,10 @@ Signed-off-by: Daniel Golle <daniel@makrotopia.org>
      return nullptr;
 --- a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/VideoLayerBridgeDRMPRIME.h
 +++ b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/VideoLayerBridgeDRMPRIME.h
-@@ -50,16 +50,17 @@ public:
-   bool Refuses(uint32_t width, uint32_t height) const;
+@@ -75,16 +75,17 @@ protected:
+                     const KODI::RENDERING::CAPTURE::CaptureResult& screen,
+                     std::vector<KODI::RENDERING::CAPTURE::CaptureLayer>& layers);
  
- protected:
 +  //! \brief Convert the buffer's descriptor to a framebuffer; 0 on failure.
 +  uint32_t CreateFramebuffer(CVideoBufferDRMPRIME* buffer);
 +

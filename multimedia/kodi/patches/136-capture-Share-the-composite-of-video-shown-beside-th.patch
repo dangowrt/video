@@ -1,0 +1,510 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Daniel Golle <daniel@makrotopia.org>
+Date: Tue, 1 Dec 2026 20:11:32 +0000
+Subject: [PATCH] [capture] Share the composite of video shown beside the GUI
+
+Composite captures on tvOS blend the native video under the GUI in a
+pixel class private to RendererVTBDisplayLayer.mm. Other renderers
+whose video bypasses the framebuffer need the same blend, so move it to
+rendering/capture as CaptureComposite() with CaptureScaleRect() for the
+geometry. It takes a list of layers, bottom first, blended over black,
+as a display stacks its planes.
+
+Signed-off-by: Daniel Golle <daniel@makrotopia.org>
+---
+ .../HwDecRender/RendererVTBDisplayLayer.mm    |  93 ++---------
+ xbmc/rendering/capture/CMakeLists.txt         |   2 +
+ xbmc/rendering/capture/CaptureComposite.cpp   | 152 ++++++++++++++++++
+ xbmc/rendering/capture/CaptureComposite.h     |  49 ++++++
+ xbmc/rendering/capture/test/CMakeLists.txt    |   3 +-
+ .../capture/test/TestCaptureComposite.cpp     | 114 +++++++++++++
+ 6 files changed, 328 insertions(+), 85 deletions(-)
+ create mode 100644 xbmc/rendering/capture/CaptureComposite.cpp
+ create mode 100644 xbmc/rendering/capture/CaptureComposite.h
+ create mode 100644 xbmc/rendering/capture/test/TestCaptureComposite.cpp
+
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererVTBDisplayLayer.mm
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererVTBDisplayLayer.mm
+@@ -11,7 +11,7 @@
+ #include "../RenderFactory.h"
+ #include "ServiceBroker.h"
+ #include "cores/VideoPlayer/DVDCodecs/Video/VTB.h"
+-#include "rendering/capture/CaptureConvert.h"
++#include "rendering/capture/CaptureComposite.h"
+ #include "rendering/capture/CaptureTypes.h"
+ #include "utils/log.h"
+ #include "windowing/GraphicContext.h"
+@@ -26,10 +26,8 @@
+ #include <iterator>
+ #include <limits>
+ #include <memory>
+-#include <mutex>
+ #include <new>
+ #include <type_traits>
+-#include <vector>
+ 
+ #include <CoreImage/CoreImage.h>
+ #include <CoreMedia/CMSampleBuffer.h>
+@@ -42,64 +40,6 @@ namespace
+ {
+ using namespace KODI::RENDERING::CAPTURE;
+ 
+-class CCompositeCapturePixels : public ICapturePixels
+-{
+-public:
+-  CCompositeCapturePixels(CaptureResult gui, CaptureResult video, unsigned int x, unsigned int y)
+-    : m_gui(std::move(gui)),
+-      m_video(std::move(video)),
+-      m_x(x),
+-      m_y(y)
+-  {
+-  }
+-
+-  const uint8_t* Lock() override
+-  {
+-    // Both inputs own their pixels; defer tonemapping and blending to the consumer.
+-    std::call_once(
+-        m_once,
+-        [this]
+-        {
+-          auto pixels =
+-              std::make_unique<uint8_t[]>(static_cast<size_t>(m_gui.width) * m_gui.height * 4);
+-          std::vector<uint8_t> video(static_cast<size_t>(m_video.width) * m_video.height * 4);
+-          if (!CaptureCopyBGRA8(m_gui, m_gui.width, m_gui.height, pixels.get()) ||
+-              !CaptureToBGRA(m_video, m_video.width, m_video.height, video.data()))
+-            return;
+-
+-          for (unsigned int y = 0; y < m_gui.height; ++y)
+-          {
+-            for (unsigned int x = 0; x < m_gui.width; ++x)
+-            {
+-              uint8_t* gui = pixels.get() + (static_cast<size_t>(y) * m_gui.width + x) * 4;
+-              if (x >= m_x && x - m_x < m_video.width && y >= m_y && y - m_y < m_video.height)
+-              {
+-                const uint8_t* src =
+-                    video.data() + (static_cast<size_t>(y - m_y) * m_video.width + x - m_x) * 4;
+-                for (unsigned int channel = 0; channel < 3; ++channel)
+-                {
+-                  // The GLES GUI is already premultiplied by its coverage alpha.
+-                  gui[channel] = static_cast<uint8_t>(std::min(
+-                      255U, gui[channel] + (src[channel] * (255U - gui[3]) + 127U) / 255U));
+-                }
+-              }
+-              gui[3] = 255;
+-            }
+-          }
+-          m_pixels = std::move(pixels);
+-        });
+-    return m_pixels.get();
+-  }
+-
+-private:
+-  CaptureResult m_gui;
+-  CaptureResult m_video;
+-  unsigned int m_x;
+-  unsigned int m_y;
+-  std::once_flag m_once;
+-  std::unique_ptr<uint8_t[]> m_pixels;
+-};
+-
+ template<typename T>
+ void PutBigEndian(uint8_t* bytes, size_t offset, double value)
+ {
+@@ -525,9 +465,6 @@ bool CRendererVTBDisplayLayer::Composite
+ 
+   if (!m_configured)
+     return true;
+-  if (!result.pixels || !result.width || !result.height ||
+-      result.width > std::numeric_limits<int>::max() / 4)
+-    return false;
+ 
+   const auto& gfx = CServiceBroker::GetWinSystem()->GetGfxContext();
+   CRect visible = m_destRect;
+@@ -535,30 +472,18 @@ bool CRendererVTBDisplayLayer::Composite
+   if (visible.IsEmpty())
+     return true;
+ 
+-  const double sx = static_cast<double>(result.width) / gfx.GetWidth();
+-  const double sy = static_cast<double>(result.height) / gfx.GetHeight();
+-  const auto x = static_cast<unsigned int>(std::lround(static_cast<double>(visible.x1) * sx));
+-  const auto y = static_cast<unsigned int>(std::lround(static_cast<double>(visible.y1) * sy));
++  const CRectGen<int> area = CaptureScaleRect(result, visible, gfx.GetWidth(), gfx.GetHeight());
++  if (area.IsEmpty())
++    return true;
+   CaptureSpec spec;
+   spec.format = CaptureFormat::NATIVE;
+-  spec.width = static_cast<unsigned int>(std::lround(static_cast<double>(visible.x2) * sx)) - x;
+-  spec.height = static_cast<unsigned int>(std::lround(static_cast<double>(visible.y2) * sy)) - y;
+-  if (!spec.width || !spec.height)
+-    return true;
++  spec.width = static_cast<unsigned int>(area.Width());
++  spec.height = static_cast<unsigned int>(area.Height());
+ 
+-  CaptureResult video;
+-  if (!CaptureVideoFrame(spec, video))
++  CaptureLayer video{{}, area.x1, area.y1};
++  if (!CaptureVideoFrame(spec, video.capture))
+     return false;
+-  result.pixels = std::make_shared<CCompositeCapturePixels>(result, std::move(video), x, y);
+-  result.stride = static_cast<int>(result.width * 4);
+-  result.format = AV_PIX_FMT_BGRA;
+-  result.color = {AVCOL_PRI_BT709, AVCOL_TRC_BT709, AVCOL_RANGE_JPEG};
+-  result.content = CaptureContent::COMPOSITE;
+-  result.hasDisplayMetadata = false;
+-  result.displayMetadata = {};
+-  result.hasLightMetadata = false;
+-  result.lightMetadata = {};
+-  return true;
++  return CaptureComposite(result, {std::move(video)});
+ }
+ 
+ CRenderInfo CRendererVTBDisplayLayer::GetRenderInfo()
+--- a/xbmc/rendering/capture/CMakeLists.txt
++++ b/xbmc/rendering/capture/CMakeLists.txt
+@@ -1,4 +1,5 @@
+ set(SOURCES CaptureBlit.cpp
++            CaptureComposite.cpp
+             CaptureConvert.cpp
+             CaptureHandle.cpp
+             CaptureMetadata.cpp
+@@ -6,6 +7,7 @@ set(SOURCES CaptureBlit.cpp
+             CaptureService.cpp)
+ 
+ set(HEADERS CaptureBlit.h
++            CaptureComposite.h
+             CaptureConvert.h
+             CaptureHandle.h
+             CaptureMetadata.h
+--- /dev/null
++++ b/xbmc/rendering/capture/CaptureComposite.cpp
+@@ -0,0 +1,152 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "CaptureComposite.h"
++
++#include "rendering/capture/CaptureConvert.h"
++#include "rendering/capture/CapturePixels.h"
++
++#include <algorithm>
++#include <cmath>
++#include <cstddef>
++#include <cstdint>
++#include <limits>
++#include <memory>
++#include <mutex>
++#include <utility>
++#include <vector>
++
++extern "C"
++{
++#include <libavutil/pixfmt.h>
++}
++
++namespace KODI
++{
++namespace RENDERING
++{
++namespace CAPTURE
++{
++
++namespace
++{
++
++// premultiplied source over destination, both 8-bit BGRA
++void BlendOver(uint8_t* dst, const uint8_t* src)
++{
++  for (unsigned int channel = 0; channel < 3; ++channel)
++    dst[channel] = static_cast<uint8_t>(
++        std::min(255U, src[channel] + (dst[channel] * (255U - src[3]) + 127U) / 255U));
++}
++
++void BlendLayer(uint8_t* canvas,
++                unsigned int canvasWidth,
++                unsigned int canvasHeight,
++                const CaptureLayer& layer)
++{
++  const CaptureResult& capture = layer.capture;
++  std::vector<uint8_t> pixels(static_cast<size_t>(capture.width) * capture.height * 4);
++  if (!CaptureToBGRA(capture, capture.width, capture.height, pixels.data()))
++    return;
++
++  const int x0 = std::max(layer.x, 0);
++  const int y0 = std::max(layer.y, 0);
++  const auto x1 =
++      static_cast<int>(std::min<int64_t>(int64_t{layer.x} + capture.width, canvasWidth));
++  const auto y1 =
++      static_cast<int>(std::min<int64_t>(int64_t{layer.y} + capture.height, canvasHeight));
++
++  for (int y = y0; y < y1; ++y)
++  {
++    for (int x = x0; x < x1; ++x)
++    {
++      uint8_t* dst = canvas + (static_cast<size_t>(y) * canvasWidth + x) * 4;
++      const uint8_t* src =
++          pixels.data() +
++          (static_cast<size_t>(y - layer.y) * capture.width + static_cast<size_t>(x - layer.x)) * 4;
++      BlendOver(dst, src);
++    }
++  }
++}
++
++class CCompositeCapturePixels : public ICapturePixels
++{
++public:
++  CCompositeCapturePixels(CaptureResult gui, std::vector<CaptureLayer> layers)
++    : m_gui(std::move(gui)),
++      m_layers(std::move(layers))
++  {
++  }
++
++  const uint8_t* Lock() override
++  {
++    // The inputs own their pixels; defer tonemapping and blending to the consumer.
++    std::call_once(m_once,
++                   [this]
++                   {
++                     const size_t size = static_cast<size_t>(m_gui.width) * m_gui.height * 4;
++                     auto canvas = std::make_unique<uint8_t[]>(size);
++                     std::vector<uint8_t> gui(size);
++                     if (!CaptureCopyBGRA8(m_gui, m_gui.width, m_gui.height, gui.data()))
++                       return;
++
++                     for (size_t i = 3; i < size; i += 4)
++                       canvas[i] = 255;
++                     for (const auto& layer : m_layers)
++                       BlendLayer(canvas.get(), m_gui.width, m_gui.height, layer);
++                     for (size_t i = 0; i < size; i += 4)
++                       BlendOver(canvas.get() + i, gui.data() + i);
++
++                     m_pixels = std::move(canvas);
++                   });
++    return m_pixels.get();
++  }
++
++private:
++  CaptureResult m_gui;
++  std::vector<CaptureLayer> m_layers;
++  std::once_flag m_once;
++  std::unique_ptr<uint8_t[]> m_pixels;
++};
++
++} // namespace
++
++CRectGen<int> CaptureScaleRect(const CaptureResult& capture,
++                               const CRect& rect,
++                               int guiWidth,
++                               int guiHeight)
++{
++  const double sx = static_cast<double>(capture.width) / guiWidth;
++  const double sy = static_cast<double>(capture.height) / guiHeight;
++  return {static_cast<int>(std::lround(static_cast<double>(rect.x1) * sx)),
++          static_cast<int>(std::lround(static_cast<double>(rect.y1) * sy)),
++          static_cast<int>(std::lround(static_cast<double>(rect.x2) * sx)),
++          static_cast<int>(std::lround(static_cast<double>(rect.y2) * sy))};
++}
++
++bool CaptureComposite(CaptureResult& result, std::vector<CaptureLayer> layers)
++{
++  if (!result.pixels || !result.width || !result.height ||
++      result.width > std::numeric_limits<int>::max() / 4)
++    return false;
++
++  result.pixels = std::make_shared<CCompositeCapturePixels>(result, std::move(layers));
++  result.stride = static_cast<int>(result.width * 4);
++  result.format = AV_PIX_FMT_BGRA;
++  result.color = {AVCOL_PRI_BT709, AVCOL_TRC_BT709, AVCOL_RANGE_JPEG};
++  result.content = CaptureContent::COMPOSITE;
++  result.hasDisplayMetadata = false;
++  result.displayMetadata = {};
++  result.hasLightMetadata = false;
++  result.lightMetadata = {};
++  return true;
++}
++
++} // namespace CAPTURE
++} // namespace RENDERING
++} // namespace KODI
+--- /dev/null
++++ b/xbmc/rendering/capture/CaptureComposite.h
+@@ -0,0 +1,49 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "rendering/capture/CaptureTypes.h"
++#include "utils/Geometry.h"
++
++#include <vector>
++
++namespace KODI
++{
++namespace RENDERING
++{
++namespace CAPTURE
++{
++
++//! \brief A picture the display shows below the framebuffer, such as video on
++//! a hardware plane, placed in the pixels of a framebuffer capture. The layer
++//! may reach past the capture's edges; it is clipped when blended.
++struct CaptureLayer
++{
++  CaptureResult capture;
++  int x{0};
++  int y{0};
++};
++
++//! \brief The pixels a rect in GUI coordinates covers in a capture of the
++//! whole GUI, which may have been taken at another size.
++CRectGen<int> CaptureScaleRect(const CaptureResult& capture,
++                               const CRect& rect,
++                               int guiWidth,
++                               int guiHeight);
++
++//! \brief Turn a framebuffer capture into the picture on screen: blend the
++//! layers, bottom first, over black and the premultiplied GUI over them. The
++//! blend runs on the consumer thread at the first read of the pixels, and the
++//! result becomes 8-bit BGRA tagged SDR BT.709 with HDR layers tonemapped.
++//! \return false when the framebuffer capture cannot take the composite
++bool CaptureComposite(CaptureResult& result, std::vector<CaptureLayer> layers);
++
++} // namespace CAPTURE
++} // namespace RENDERING
++} // namespace KODI
+--- a/xbmc/rendering/capture/test/CMakeLists.txt
++++ b/xbmc/rendering/capture/test/CMakeLists.txt
+@@ -1,4 +1,5 @@
+-set(SOURCES TestCaptureConvert.cpp
++set(SOURCES TestCaptureComposite.cpp
++            TestCaptureConvert.cpp
+             TestCaptureMetadata.cpp
+             TestCaptureReadback.cpp
+             TestCaptureService.cpp)
+--- /dev/null
++++ b/xbmc/rendering/capture/test/TestCaptureComposite.cpp
+@@ -0,0 +1,114 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "rendering/capture/CaptureComposite.h"
++#include "rendering/capture/CapturePixels.h"
++#include "rendering/capture/CaptureTypes.h"
++
++#include <array>
++#include <cstring>
++#include <memory>
++
++extern "C"
++{
++#include <libavutil/pixfmt.h>
++}
++
++#include <gtest/gtest.h>
++
++using namespace KODI::RENDERING::CAPTURE;
++
++namespace
++{
++
++using Pixel = std::array<uint8_t, 4>;
++
++// an 8-bit BGRA capture filled with one pixel value
++CaptureResult MakeFilled(unsigned int width, unsigned int height, const Pixel& pixel)
++{
++  auto pixels = std::make_unique<uint8_t[]>(static_cast<size_t>(width) * height * 4);
++  for (size_t i = 0; i < static_cast<size_t>(width) * height; i++)
++    std::memcpy(pixels.get() + i * 4, pixel.data(), 4);
++
++  CaptureResult result;
++  result.width = width;
++  result.height = height;
++  result.stride = static_cast<int>(width * 4);
++  result.format = AV_PIX_FMT_BGRA;
++  result.pixels = std::make_shared<CHeapCapturePixels>(std::move(pixels));
++  result.color.primaries = AVCOL_PRI_BT709;
++  result.color.transfer = AVCOL_TRC_IEC61966_2_1;
++  result.color.range = AVCOL_RANGE_JPEG;
++  return result;
++}
++
++Pixel At(const CaptureResult& result, unsigned int x, unsigned int y)
++{
++  CScopedCapturePixels lock(*result.pixels);
++  Pixel pixel;
++  std::memcpy(pixel.data(), lock.data() + (static_cast<size_t>(y) * result.width + x) * 4, 4);
++  return pixel;
++}
++
++} // namespace
++
++TEST(TestCaptureComposite, TransparentGuiShowsLayerOverBlack)
++{
++  CaptureResult result = MakeFilled(4, 4, {0, 0, 0, 0});
++  ASSERT_TRUE(CaptureComposite(result, {{MakeFilled(2, 2, {10, 20, 30, 255}), 1, 1}}));
++
++  ASSERT_TRUE(result.pixels);
++  EXPECT_EQ(result.format, AV_PIX_FMT_BGRA);
++  EXPECT_EQ(result.stride, 16);
++  EXPECT_EQ(result.content, CaptureContent::COMPOSITE);
++  EXPECT_EQ(At(result, 0, 0), (Pixel{0, 0, 0, 255}));
++  EXPECT_EQ(At(result, 1, 1), (Pixel{10, 20, 30, 255}));
++  EXPECT_EQ(At(result, 2, 2), (Pixel{10, 20, 30, 255}));
++  EXPECT_EQ(At(result, 3, 3), (Pixel{0, 0, 0, 255}));
++}
++
++TEST(TestCaptureComposite, PremultipliedGuiOverLayer)
++{
++  // half-covered GUI pixel: 100 premultiplied over a layer value of 200
++  CaptureResult result = MakeFilled(2, 1, {100, 100, 100, 128});
++  ASSERT_TRUE(CaptureComposite(result, {{MakeFilled(1, 1, {200, 200, 200, 255}), 0, 0}}));
++
++  EXPECT_EQ(At(result, 0, 0), (Pixel{200, 200, 200, 255}));
++  EXPECT_EQ(At(result, 1, 0), (Pixel{100, 100, 100, 255}));
++}
++
++TEST(TestCaptureComposite, LayersBlendBottomFirst)
++{
++  CaptureResult result = MakeFilled(1, 1, {0, 0, 0, 0});
++  ASSERT_TRUE(CaptureComposite(result, {{MakeFilled(1, 1, {200, 0, 0, 255}), 0, 0},
++                                        {MakeFilled(1, 1, {0, 50, 0, 128}), 0, 0}}));
++
++  EXPECT_EQ(At(result, 0, 0), (Pixel{100, 50, 0, 255}));
++}
++
++TEST(TestCaptureComposite, LayerClippedAtEdges)
++{
++  CaptureResult result = MakeFilled(2, 2, {0, 0, 0, 0});
++  ASSERT_TRUE(CaptureComposite(result, {{MakeFilled(2, 2, {1, 2, 3, 255}), -1, 1}}));
++
++  EXPECT_EQ(At(result, 0, 0), (Pixel{0, 0, 0, 255}));
++  EXPECT_EQ(At(result, 0, 1), (Pixel{1, 2, 3, 255}));
++  EXPECT_EQ(At(result, 1, 1), (Pixel{0, 0, 0, 255}));
++}
++
++TEST(TestCaptureComposite, ScaleRectToCaptureSize)
++{
++  const CaptureResult capture = MakeFilled(960, 540, {0, 0, 0, 0});
++  const CRectGen<int> area =
++      CaptureScaleRect(capture, {-10.0f, 100.0f, 1930.0f, 980.0f}, 1920, 1080);
++
++  EXPECT_EQ(area.x1, -5);
++  EXPECT_EQ(area.y1, 50);
++  EXPECT_EQ(area.x2, 965);
++  EXPECT_EQ(area.y2, 490);
++}

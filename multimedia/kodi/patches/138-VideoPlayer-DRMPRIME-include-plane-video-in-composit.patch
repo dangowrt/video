@@ -1,0 +1,186 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Daniel Golle <daniel@makrotopia.org>
+Date: Tue, 1 Dec 2026 20:13:23 +0000
+Subject: [PATCH] [VideoPlayer] DRMPRIME: include plane video in composite
+ captures
+
+With the video on a DRM plane, a composite capture (a screenshot, the
+composite half of "both") reads only the GUI framebuffer, so the video
+area comes out black. Implement CompositeVideoCapture(): the video layer
+bridge, which knows what it put on its planes and where, captures each
+plane's buffer through the existing GLES import at the size it is shown,
+and the layers are blended under the GUI capture. A bridge that drives
+more planes can add their layers by overriding CaptureLayers().
+
+Signed-off-by: Daniel Golle <daniel@makrotopia.org>
+---
+ .../HwDecRender/RendererDRMPRIME.cpp          | 16 +++++++
+ .../HwDecRender/RendererDRMPRIME.h            |  1 +
+ .../HwDecRender/VideoLayerBridgeDRMPRIME.cpp  | 43 +++++++++++++++++++
+ .../HwDecRender/VideoLayerBridgeDRMPRIME.h    | 26 +++++++++++
+ 4 files changed, 86 insertions(+)
+
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIME.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIME.cpp
+@@ -15,6 +15,7 @@
+ #include "cores/VideoPlayer/VideoRenderers/HwDecRender/VideoLayerBridgeDRMPRIME.h"
+ #include "cores/VideoPlayer/VideoRenderers/RenderFactory.h"
+ #include "cores/VideoPlayer/VideoRenderers/RenderFlags.h"
++#include "rendering/capture/CaptureComposite.h"
+ #include "settings/DisplaySettings.h"
+ #include "settings/Settings.h"
+ #include "settings/SettingsComponent.h"
+@@ -226,6 +227,21 @@ bool CRendererDRMPRIME::CaptureVideoFram
+   return CaptureDRMPRIMEVideo(buffer, spec, result);
+ }
+ 
++bool CRendererDRMPRIME::CompositeVideoCapture(KODI::RENDERING::CAPTURE::CaptureResult& result)
++{
++  using namespace KODI::RENDERING::CAPTURE;
++
++  if (m_iLastRenderBuffer < 0 || !m_videoLayerBridge)
++    return true;
++
++  std::vector<CaptureLayer> layers;
++  if (!m_videoLayerBridge->CaptureLayers(result, layers))
++    return false;
++  if (layers.empty())
++    return true;
++  return CaptureComposite(result, std::move(layers));
++}
++
+ CRenderInfo CRendererDRMPRIME::GetRenderInfo()
+ {
+   CRenderInfo info;
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIME.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIME.h
+@@ -36,6 +36,7 @@ public:
+   bool IsGuiLayer() override { return false; }
+   bool CaptureVideoFrame(const KODI::RENDERING::CAPTURE::CaptureSpec& spec,
+                          KODI::RENDERING::CAPTURE::CaptureResult& result) override;
++  bool CompositeVideoCapture(KODI::RENDERING::CAPTURE::CaptureResult& result) override;
+   CRenderInfo GetRenderInfo() override;
+   void Update() override;
+   void RenderUpdate(
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/VideoLayerBridgeDRMPRIME.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/VideoLayerBridgeDRMPRIME.cpp
+@@ -8,8 +8,10 @@
+ 
+ #include "VideoLayerBridgeDRMPRIME.h"
+ 
++#include "DRMPRIMECaptureGLES.h"
+ #include "ServiceBroker.h"
+ #include "cores/VideoPlayer/Buffers/VideoBufferDRMPRIME.h"
++#include "rendering/capture/CaptureComposite.h"
+ #include "utils/log.h"
+ #include "windowing/WinSystem.h"
+ #include "windowing/gbm/drm/DRMAtomic.h"
+@@ -45,6 +47,7 @@ void CVideoLayerBridgeDRMPRIME::Disable(
+   // disable video plane
+   m_DRM->AddProperty(plane, "FB_ID", 0);
+   m_DRM->AddProperty(plane, "CRTC_ID", 0);
++  m_shown = false;
+ }
+ 
+ void CVideoLayerBridgeDRMPRIME::Acquire(CVideoBufferDRMPRIME* buffer, uint32_t fbId)
+@@ -265,6 +268,7 @@ void CVideoLayerBridgeDRMPRIME::AddPlane
+ 
+   for (const auto& [name, value] : properties)
+     m_DRM->AddProperty(plane, name, value);
++  m_shown = true;
+ }
+ 
+ // a new size or place is tested once, as a refused request would fail every frame
+@@ -292,3 +296,42 @@ bool CVideoLayerBridgeDRMPRIME::PlaneAcc
+   m_refused = size;
+   return false;
+ }
++
++bool CVideoLayerBridgeDRMPRIME::CaptureLayers(
++    const KODI::RENDERING::CAPTURE::CaptureResult& screen,
++    std::vector<KODI::RENDERING::CAPTURE::CaptureLayer>& layers)
++{
++  if (!m_buffer || !m_shown)
++    return true;
++
++  return CaptureLayer(m_buffer, m_destRect, KODI::RENDERING::CAPTURE::CaptureFormat::NATIVE, screen,
++                      layers);
++}
++
++bool CVideoLayerBridgeDRMPRIME::CaptureLayer(
++    CVideoBufferDRMPRIME* buffer,
++    const CRect& rect,
++    KODI::RENDERING::CAPTURE::CaptureFormat format,
++    const KODI::RENDERING::CAPTURE::CaptureResult& screen,
++    std::vector<KODI::RENDERING::CAPTURE::CaptureLayer>& layers)
++{
++  using namespace KODI::RENDERING::CAPTURE;
++
++  const RESOLUTION_INFO mode = m_DRM->GetCurrentMode();
++  const CRectGen<int> area = CaptureScaleRect(screen, rect, mode.iScreenWidth, mode.iScreenHeight);
++  const CRectGen<int> bounds{0, 0, static_cast<int>(screen.width), static_cast<int>(screen.height)};
++  if (area.IsEmpty() || !area.Intersects(bounds))
++    return true;
++
++  // the plane shows the whole buffer at rect; the composite clips it
++  CaptureSpec spec;
++  spec.format = format;
++  spec.width = static_cast<unsigned int>(area.Width());
++  spec.height = static_cast<unsigned int>(area.Height());
++
++  KODI::RENDERING::CAPTURE::CaptureLayer layer{{}, area.x1, area.y1};
++  if (!CaptureDRMPRIMEVideo(buffer, spec, layer.capture))
++    return false;
++  layers.push_back(std::move(layer));
++  return true;
++}
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/VideoLayerBridgeDRMPRIME.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/VideoLayerBridgeDRMPRIME.h
+@@ -23,6 +23,16 @@
+ 
+ namespace KODI
+ {
++namespace RENDERING
++{
++namespace CAPTURE
++{
++enum class CaptureFormat;
++struct CaptureLayer;
++struct CaptureResult;
++} // namespace CAPTURE
++} // namespace RENDERING
++
+ namespace WINDOWING
+ {
+ namespace GBM
+@@ -49,7 +59,22 @@ public:
+   //! \brief Whether the video plane refused to show pictures of this size
+   bool Refuses(uint32_t width, uint32_t height) const;
+ 
++  /*!
++   * \brief Capture what this bridge shows on its planes as layers of a capture
++   * of the screen, bottom first; render thread, GL context current
++   * \return false when a plane's buffer cannot be captured
++   */
++  virtual bool CaptureLayers(const KODI::RENDERING::CAPTURE::CaptureResult& screen,
++                             std::vector<KODI::RENDERING::CAPTURE::CaptureLayer>& layers);
++
+ protected:
++  //! \brief Add a buffer shown at rect, in screen pixels, to the layers.
++  bool CaptureLayer(CVideoBufferDRMPRIME* buffer,
++                    const CRect& rect,
++                    KODI::RENDERING::CAPTURE::CaptureFormat format,
++                    const KODI::RENDERING::CAPTURE::CaptureResult& screen,
++                    std::vector<KODI::RENDERING::CAPTURE::CaptureLayer>& layers);
++
+   std::shared_ptr<KODI::WINDOWING::GBM::CDRMAtomic> m_DRM;
+ 
+ private:
+@@ -73,6 +98,7 @@ private:
+   bool PlaneAccepts(KODI::WINDOWING::GBM::CDRMPlane* plane, const Properties& properties);
+ 
+   CRect m_destRect;
++  bool m_shown{false};
+   std::optional<std::pair<std::pair<uint32_t, uint32_t>, CRect>> m_tested;
+   bool m_accepted{false};
+ 
