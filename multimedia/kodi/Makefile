@@ -9,7 +9,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=kodi
 PKG_VERSION:=22.0_rc2
-PKG_RELEASE:=15
+PKG_RELEASE:=16
 
 # Tag 22.0rc2-Piers (version.txt: 22.0 RC2); pinned by commit so the
 # tarball name stays stable should the tag ever move.
@@ -78,6 +78,7 @@ define Package/kodi
   DEPENDS:=@FFMPEG_GPL video-support accel-support input-support audio-support \
 	+libffmpeg +libass +waylandpp +libwayland \
 	+libxkbcommon +xkeyboard-config +libinput +libudev +libdisplay-info +libmesa +libdrm +crossguid \
+	+kmod-dma-buf-heap-system \
 	+KODI_WEBSERVER:libmicrohttpd +KODI_DBUS:libdbus +KODI_SMB:samba4-libs \
 	+KODI_PULSEAUDIO:libpulse +KODI_PIPEWIRE:pipewire \
 	+KODI_AVAHI:libavahi-client +KODI_AVAHI:avahi-dbus-daemon \
