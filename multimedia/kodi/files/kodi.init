@@ -60,8 +60,11 @@ start_service() {
 	procd_set_param group "$KODI_USER"
 	# PIPEWIRE_RUNTIME_DIR: the shared system-mode socket directory, which
 	# kodi reaches through its membership in the 'audio' group
+	# PVR_I_WANT_A_BROKEN_VULKAN_DRIVER: Mesa's PowerVR driver, zink's Vulkan
+	# device on those GPUs, refuses non-conformant GPUs without it
 	procd_set_param env HOME="$temp_dir" KODI_DATA="$data_dir" \
 		KODI_TEMP="$temp_dir" PIPEWIRE_RUNTIME_DIR=/var/run/pipewire \
+		PVR_I_WANT_A_BROKEN_VULKAN_DRIVER=1 \
 		${KODI_PRELOAD:+LD_PRELOAD="$KODI_PRELOAD"}
 	# Same limits the pipewire services get: libpipewire is linked into kodi
 	# and its module-rt gives the audio thread realtime priority through
