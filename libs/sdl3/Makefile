@@ -1,12 +1,12 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=sdl3
-PKG_VERSION:=3.4.14
-PKG_RELEASE:=2
+PKG_VERSION:=3.4.20
+PKG_RELEASE:=1
 
 PKG_SOURCE:=SDL3-$(PKG_VERSION).tar.gz
 PKG_SOURCE_URL:=https://github.com/libsdl-org/SDL/releases/download/release-$(PKG_VERSION)/
-PKG_HASH:=30d4aa2b3037718142b32dffd4e72f917ebb6cc5227150e7bb9c45efb2153aeb
+PKG_HASH:=f3bb06f55bed9557227a700af2ea62e49497ebdf58037732a731a5fb3ef8581f
 
 PKG_BUILD_DIR:=$(BUILD_DIR)/SDL3-$(PKG_VERSION)
 
@@ -76,7 +76,7 @@ define Package/libsdl3
   CATEGORY:=Libraries
   TITLE:=Simple DirectMedia Layer 3
   URL:=https://www.libsdl.org
-  DEPENDS:=+libstdcpp +alsa-lib +libusb-1.0 +libudev-zero +pulseaudio +libmesa
+  DEPENDS:=+libstdcpp +alsa-lib +libusb-1.0 +libudev-zero +libpulse +libmesa
 endef
 
 define Package/libsdl3/description
@@ -108,10 +108,19 @@ define Package/libsdl3-tests/description
 endef
 
 define Package/libsdl3-tests/install
-	$(INSTALL_DIR) $(1)/usr/libexec/installed-tests
-	$(CP) $(PKG_INSTALL_DIR)/usr/libexec/installed-tests/* $(1)/usr/libexec/installed-tests
-	$(INSTALL_DIR) $(1)/usr/share/installed-tests
-	$(CP) $(PKG_INSTALL_DIR)/usr/share/installed-tests/* $(1)/usr/share/installed-tests
+	$(INSTALL_DIR) $(1)/usr/libexec/installed-tests/SDL3 \
+		$(1)/usr/share/installed-tests/SDL3/data
+	$(CP) $(PKG_INSTALL_DIR)/usr/share/installed-tests/SDL3/* \
+		$(1)/usr/share/installed-tests/SDL3
+	for f in $(PKG_INSTALL_DIR)/usr/libexec/installed-tests/SDL3/*; do \
+		if [ -x "$$$$f" ]; then \
+			$(CP) "$$$$f" $(1)/usr/libexec/installed-tests/SDL3/; \
+		else \
+			$(CP) "$$$$f" $(1)/usr/share/installed-tests/SDL3/data/; \
+			$(LN) "../../../share/installed-tests/SDL3/data/$$$${f##*/}" \
+				$(1)/usr/libexec/installed-tests/SDL3/; \
+		fi; \
+	done
 endef
 
 $(eval $(call BuildPackage,libsdl3))
