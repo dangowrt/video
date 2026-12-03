@@ -194,7 +194,7 @@ Signed-off-by: Daniel Golle <daniel@makrotopia.org>
     * \brief Send the frames of pages' video to the observer, none with nullptr
     */
    void SetVideoObserver(IWebVideoObserver* observer);
-@@ -222,7 +235,7 @@ private:
+@@ -234,7 +247,7 @@ private:
    void UpdateVideo();
    void Spawn();
    void SpawnIfPreloaded();
@@ -203,7 +203,7 @@ Signed-off-by: Daniel Golle <daniel@makrotopia.org>
    void ConfigureView(const std::string& profile);
    bool ConfigureViewFromAddon(const std::string& profile);
    std::string UplinkOf(const std::string& profile) const;
-@@ -250,6 +263,8 @@ private:
+@@ -262,6 +275,8 @@ private:
    bool m_respawned{false};
    bool m_restarting{false};
    bool m_restartWhenIdle{false};
@@ -248,7 +248,7 @@ Signed-off-by: Daniel Golle <daniel@makrotopia.org>
  
  #include <linux/input-event-codes.h>
  
-@@ -246,6 +254,30 @@ FilterListWait NextFilterListWait(const
+@@ -259,6 +267,30 @@ FilterListWait NextFilterListWait(const
    return wait;
  }
  
@@ -279,7 +279,7 @@ Signed-off-by: Daniel Golle <daniel@makrotopia.org>
  } // unnamed namespace
  
  CWebPlayer::CWebPlayer(IPlayerCallback& callback)
-@@ -302,6 +334,8 @@ bool CWebPlayer::OpenFile(const CFileIte
+@@ -315,6 +347,8 @@ bool CWebPlayer::OpenFile(const CFileIte
    m_openFailed = false;
    playLock.unlock();
  
@@ -288,7 +288,7 @@ Signed-off-by: Daniel Golle <daniel@makrotopia.org>
    if (!m_manager->RequestView(m_profile, *this) || !AwaitFilterLists())
    {
      playLock.lock();
-@@ -1015,6 +1049,28 @@ bool CWebPlayer::ConfigureRenderer(const
+@@ -1043,6 +1077,28 @@ bool CWebPlayer::ConfigureRenderer(const
    return true;
  }
  

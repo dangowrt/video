@@ -118,7 +118,7 @@ Signed-off-by: Daniel Golle <daniel@makrotopia.org>
    if (!WebAppFilesOf(addon, *type, files, failed))
 --- a/xbmc/cores/WebPlayer/WebClientManager.h
 +++ b/xbmc/cores/WebPlayer/WebClientManager.h
-@@ -226,6 +226,7 @@ private:
+@@ -238,6 +238,7 @@ private:
    void ConfigureView(const std::string& profile);
    bool ConfigureViewFromAddon(const std::string& profile);
    std::string UplinkOf(const std::string& profile) const;

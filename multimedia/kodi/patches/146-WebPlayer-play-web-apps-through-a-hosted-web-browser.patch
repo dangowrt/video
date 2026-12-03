@@ -19,11 +19,13 @@ menus, the pointer and touch go to the browser, a touch that starts in
 the web window staying with the page until it ends, and the browser
 learns the screen's physical size and whether the user's language is
 written right to left, so that it can tell a swipe in from the screen's
-edge; text fields open Kodi's keyboard along the bottom of the screen.
-Input the page takes counts as activity as Kodi's own input does: it
-resets the idle timers, and a key that wakes the display does nothing
-else. The browser's audio plays through Kodi's audio engine over a
-socket of its own, and pages decrypt with the CDM inputstream.adaptive
+edge. While a text field of the page has the focus and no keyboard is
+attached, Select opens Kodi's keyboard along the bottom of the screen;
+what is typed there goes to the field at once, and Back closes the
+keyboard. Input the page takes counts as activity as Kodi's own input
+does: it resets the idle timers, and a key that wakes the display does
+nothing else. The browser's audio plays through Kodi's audio engine over
+a socket of its own, and pages decrypt with the CDM inputstream.adaptive
 installed. The player starts out paused and lists no media while the
 user browses; it announces pause and resume as the page's media stops
 and starts, and a stream change when the page gains or loses video or
@@ -95,7 +97,7 @@ Signed-off-by: Daniel Golle <daniel@makrotopia.org>
  cmake/installdata/common/addons.txt           |    1 +
  .../optional/common/waylandserver.txt         |    1 +
  system/addon-manifest.xml                     |    1 +
- system/keymaps/keyboard.xml                   |   12 +
+ system/keymaps/keyboard.xml                   |   17 +
  system/settings/settings.xml                  |   37 +
  xbmc/GUIInfoManager.cpp                       |   11 +-
  xbmc/addons/AddonBuilder.cpp                  |    1 +
@@ -113,24 +115,24 @@ Signed-off-by: Daniel Golle <daniel@makrotopia.org>
  xbmc/cores/WebPlayer/GUIDialogWebKeyboard.h   |   35 +
  xbmc/cores/WebPlayer/GUIDialogWebOSD.cpp      |  112 ++
  xbmc/cores/WebPlayer/GUIDialogWebOSD.h        |   42 +
- .../WebPlayer/GUIWindowFullScreenWeb.cpp      |  184 +++
+ .../WebPlayer/GUIWindowFullScreenWeb.cpp      |  193 +++
  xbmc/cores/WebPlayer/GUIWindowFullScreenWeb.h |   52 +
  xbmc/cores/WebPlayer/WebApp.h                 |   35 +
  xbmc/cores/WebPlayer/WebAudioServer.cpp       |  796 ++++++++++++
  xbmc/cores/WebPlayer/WebAudioServer.h         |  136 ++
- xbmc/cores/WebPlayer/WebClientManager.cpp     | 1110 +++++++++++++++++
- xbmc/cores/WebPlayer/WebClientManager.h       |  266 ++++
+ xbmc/cores/WebPlayer/WebClientManager.cpp     | 1126 +++++++++++++++++
+ xbmc/cores/WebPlayer/WebClientManager.h       |  278 ++++
  xbmc/cores/WebPlayer/WebLayerBridge.cpp       |  273 ++++
  xbmc/cores/WebPlayer/WebLayerBridge.h         |   97 ++
- xbmc/cores/WebPlayer/WebPlayer.cpp            | 1030 +++++++++++++++
- xbmc/cores/WebPlayer/WebPlayer.h              |  197 +++
+ xbmc/cores/WebPlayer/WebPlayer.cpp            | 1058 ++++++++++++++++
+ xbmc/cores/WebPlayer/WebPlayer.h              |  198 +++
  xbmc/cores/WebPlayer/WebPlayerDefs.h          |   31 +
  xbmc/cores/WebPlayer/WebVideoBuffer.cpp       |  112 ++
  xbmc/cores/WebPlayer/WebVideoBuffer.h         |   68 +
  xbmc/cores/WebPlayer/WebVideoServer.cpp       |  437 +++++++
  xbmc/cores/WebPlayer/WebVideoServer.h         |  178 +++
  xbmc/cores/WebPlayer/kodi-web-audio.h         |  175 +++
- xbmc/cores/WebPlayer/kodi-web-video.h         |  140 +++
+ xbmc/cores/WebPlayer/kodi-web-video.h         |  140 ++
  .../playercorefactory/PlayerCoreConfig.cpp    |    9 +
  .../playercorefactory/PlayerCoreFactory.cpp   |   11 +
  xbmc/filesystem/AddonsDirectory.cpp           |   16 +-
@@ -154,7 +156,7 @@ Signed-off-by: Daniel Golle <daniel@makrotopia.org>
  xbmc/utils/ExecString.cpp                     |    2 +
  xbmc/utils/Screenshot.cpp                     |    6 +-
  xbmc/windows/GUIMediaWindow.cpp               |    9 +
- 71 files changed, 6654 insertions(+), 60 deletions(-)
+ 71 files changed, 6725 insertions(+), 60 deletions(-)
  create mode 100644 addons/kodi.webapp/addon.xml
  create mode 100644 addons/skin.estuary/xml/DialogWebKeyboard.xml
  create mode 100644 addons/skin.estuary/xml/DialogWebOSD.xml
@@ -1040,7 +1042,7 @@ Signed-off-by: Daniel Golle <daniel@makrotopia.org>
    <addon>metadata.common.allmusic.com</addon>
 --- a/system/keymaps/keyboard.xml
 +++ b/system/keymaps/keyboard.xml
-@@ -479,6 +479,18 @@
+@@ -479,6 +479,23 @@
        <escape>OSD</escape>
      </keyboard>
    </FullscreenGame>
@@ -1056,6 +1058,11 @@ Signed-off-by: Daniel Golle <daniel@makrotopia.org>
 +      <menu>OSD</menu>
 +    </keyboard>
 +  </WebOSD>
++  <WebKeyboard>
++    <keyboard>
++      <browser_back>Back</browser_back>
++    </keyboard>
++  </WebKeyboard>
    <GameOSD>
      <keyboard>
        <m>OSD</m>
@@ -1722,7 +1729,7 @@ Signed-off-by: Daniel Golle <daniel@makrotopia.org>
 +} // namespace KODI
 --- /dev/null
 +++ b/xbmc/cores/WebPlayer/GUIWindowFullScreenWeb.cpp
-@@ -0,0 +1,184 @@
+@@ -0,0 +1,193 @@
 +/*
 + *  Copyright (C) 2026 Team Kodi
 + *  This file is part of Kodi - https://kodi.tv
@@ -1734,6 +1741,7 @@ Signed-off-by: Daniel Golle <daniel@makrotopia.org>
 +#include "GUIWindowFullScreenWeb.h"
 +
 +#include "ServiceBroker.h"
++#include "WebClientManager.h"
 +#include "application/ApplicationComponents.h"
 +#include "application/ApplicationPlayer.h"
 +#include "guilib/GUIComponent.h"
@@ -1816,6 +1824,14 @@ Signed-off-by: Daniel Golle <daniel@makrotopia.org>
 +    case ACTION_SHOW_GUI:
 +      CServiceBroker::GetGUI()->GetWindowManager().PreviousWindow();
 +      return true;
++    case ACTION_SELECT_ITEM:
++    case ACTION_ENTER:
++    {
++      const auto manager = CServiceBroker::GetAppComponents().GetComponent<CWebClientManager>();
++      if (manager && manager->OpenKeyboard())
++        return true;
++      break;
++    }
 +    default:
 +      break;
 +  }
@@ -2940,7 +2956,7 @@ Signed-off-by: Daniel Golle <daniel@makrotopia.org>
 +} // namespace KODI
 --- /dev/null
 +++ b/xbmc/cores/WebPlayer/WebClientManager.cpp
-@@ -0,0 +1,1110 @@
+@@ -0,0 +1,1126 @@
 +/*
 + *  Copyright (C) 2026 Team Kodi
 + *  This file is part of Kodi - https://kodi.tv
@@ -3948,20 +3964,36 @@ Signed-off-by: Daniel Golle <daniel@makrotopia.org>
 +  std::unique_lock lock(m_lock);
 +  m_textInputActive = true;
 +  m_textInput = state;
++}
++
++bool CWebClientManager::WantsKeyboard() const
++{
++  std::unique_lock lock(m_lock);
 +  // a typist with a real keyboard types into the page directly
-+  if (m_keyboardOpen || HasPhysicalKeyboard())
-+    return;
++  return m_textInputActive && !HasPhysicalKeyboard();
++}
++
++bool CWebClientManager::OpenKeyboard()
++{
++  std::unique_lock lock(m_lock);
++  if (!m_textInputActive || HasPhysicalKeyboard())
++    return false;
++  if (m_keyboardOpen)
++    return true;
++
++  const std::string text = m_textInput.surrounding;
++  const bool hidden = m_textInput.IsHidden();
 +  m_keyboardOpen = true;
-+  m_keyboardText = state.surrounding;
-+  m_replaceBefore = static_cast<uint32_t>(std::max<int32_t>(state.cursor, 0));
-+  m_replaceAfter = static_cast<uint32_t>(
-+      state.surrounding.size() > m_replaceBefore ? state.surrounding.size() - m_replaceBefore : 0);
++  m_keyboardText = text;
++  m_replaceBefore = static_cast<uint32_t>(std::max<int32_t>(m_textInput.cursor, 0));
++  m_replaceAfter =
++      static_cast<uint32_t>(text.size() > m_replaceBefore ? text.size() - m_replaceBefore : 0);
 +  m_coveredTop = std::numeric_limits<int32_t>::max();
 +  m_scrolledCaretY = std::numeric_limits<int32_t>::min();
 +  lock.unlock();
 +
-+  CServiceBroker::GetJobManager()->AddJob(
-+      new CWebKeyboardJob(*this, state.surrounding, state.IsHidden()), nullptr);
++  CServiceBroker::GetJobManager()->AddJob(new CWebKeyboardJob(*this, text, hidden), nullptr);
++  return true;
 +}
 +
 +void CWebClientManager::OnTextInputUpdated(const TextInputState& state)
@@ -4053,7 +4085,7 @@ Signed-off-by: Daniel Golle <daniel@makrotopia.org>
 +}
 --- /dev/null
 +++ b/xbmc/cores/WebPlayer/WebClientManager.h
-@@ -0,0 +1,266 @@
+@@ -0,0 +1,278 @@
 +/*
 + *  Copyright (C) 2026 Team Kodi
 + *  This file is part of Kodi - https://kodi.tv
@@ -4186,6 +4218,18 @@ Signed-off-by: Daniel Golle <daniel@makrotopia.org>
 +  void LoadUrl(const std::string& profile, const std::string& url);
 +  void Navigate(const std::string& profile, WAYLANDHOST::WebNavigation action);
 +  void SetActive(const std::string& profile, bool active);
++
++  /*!
++   * \brief Whether Select belongs to Kodi's keyboard: a text field of the
++   * page has the focus and no keyboard to type on is attached
++   */
++  bool WantsKeyboard() const;
++
++  /*!
++   * \brief Open Kodi's keyboard on the focused text field; false when
++   * Select belongs to the page
++   */
++  bool OpenKeyboard();
 +
 +  // implementation of IRenderLoop
 +  void FrameMove() override;
@@ -4698,7 +4742,7 @@ Signed-off-by: Daniel Golle <daniel@makrotopia.org>
 +} // namespace KODI
 --- /dev/null
 +++ b/xbmc/cores/WebPlayer/WebPlayer.cpp
-@@ -0,0 +1,1030 @@
+@@ -0,0 +1,1058 @@
 +/*
 + *  Copyright (C) 2026 Team Kodi
 + *  This file is part of Kodi - https://kodi.tv
@@ -4861,6 +4905,19 @@ Signed-off-by: Daniel Golle <daniel@makrotopia.org>
 +    case ACTION_VOLUME_UP:
 +    case ACTION_VOLUME_DOWN:
 +    case ACTION_MUTE:
++      return true;
++    default:
++      return false;
++  }
++}
++
++bool IsSelectKey(const CKey& key)
++{
++  CInputManager& input = CServiceBroker::GetInputManager();
++  switch (input.GetAction(WINDOW_FULLSCREEN_WEB, key, true).GetID())
++  {
++    case ACTION_SELECT_ITEM:
++    case ACTION_ENTER:
 +      return true;
 +    default:
 +      return false;
@@ -5222,6 +5279,7 @@ Signed-off-by: Daniel Golle <daniel@makrotopia.org>
 +  for (uint32_t scancode : m_pressedKeys)
 +    m_manager->GetHost()->KeyboardKey(scancode, false);
 +  m_pressedKeys.clear();
++  m_selectKeys.clear();
 +  m_pressedButtons.clear();
 +
 +  std::unique_lock lock(m_touchLock);
@@ -5258,7 +5316,21 @@ Signed-off-by: Daniel Golle <daniel@makrotopia.org>
 +  {
 +    if (InputWakesDisplay())
 +      return true;
++    if (m_selectKeys.contains(keysym.scancode))
++      return true;
++    // the keyboard opens on release, so that the dialog sees nothing of
++    // the key that opened it
++    if (!m_pressedKeys.contains(keysym.scancode) && IsSelectKey(key) && m_manager->WantsKeyboard())
++    {
++      m_selectKeys.insert(keysym.scancode);
++      return true;
++    }
 +    m_pressedKeys.insert(keysym.scancode);
++  }
++  else if (m_selectKeys.erase(keysym.scancode) > 0)
++  {
++    m_manager->OpenKeyboard();
++    return true;
 +  }
 +  else if (m_pressedKeys.erase(keysym.scancode) == 0)
 +    return true;
@@ -5731,7 +5803,7 @@ Signed-off-by: Daniel Golle <daniel@makrotopia.org>
 +}
 --- /dev/null
 +++ b/xbmc/cores/WebPlayer/WebPlayer.h
-@@ -0,0 +1,197 @@
+@@ -0,0 +1,198 @@
 +/*
 + *  Copyright (C) 2026 Team Kodi
 + *  This file is part of Kodi - https://kodi.tv
@@ -5915,6 +5987,7 @@ Signed-off-by: Daniel Golle <daniel@makrotopia.org>
 +  std::atomic<bool> m_mediaAudio{false};
 +  bool m_mediaPlaying{false};
 +  std::set<uint32_t> m_pressedKeys;
++  std::set<uint32_t> m_selectKeys;
 +  std::set<MOUSE::BUTTON_ID> m_pressedButtons;
 +  int m_pointerX{-1};
 +  int m_pointerY{-1};

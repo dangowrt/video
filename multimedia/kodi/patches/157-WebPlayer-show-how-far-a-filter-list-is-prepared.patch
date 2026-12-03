@@ -98,7 +98,7 @@ Signed-off-by: Daniel Golle <daniel@makrotopia.org>
  
    /*!
     * \brief Set whenever a filter list's state changes
-@@ -187,6 +188,10 @@ public:
+@@ -199,6 +200,10 @@ public:
    void OnWebViewCreated(const std::string& profile, WAYLANDHOST::CWaylandSurface& surface) override;
    void OnWebViewUnavailable(const std::string& profile, const std::string& message) override;
    void OnWebFilterListPrepared(const std::string& name, bool prepared) override;
@@ -269,7 +269,7 @@ Signed-off-by: Daniel Golle <daniel@makrotopia.org>
  
 --- a/xbmc/cores/WebPlayer/WebPlayer.cpp
 +++ b/xbmc/cores/WebPlayer/WebPlayer.cpp
-@@ -254,6 +254,21 @@ FilterListWait NextFilterListWait(const
+@@ -267,6 +267,21 @@ FilterListWait NextFilterListWait(const
    return wait;
  }
  
@@ -291,7 +291,7 @@ Signed-off-by: Daniel Golle <daniel@makrotopia.org>
  // inputstreamhelper's Widevine check, run to its end
  class CCdmCheck : public IRunnable
  {
-@@ -1100,7 +1115,20 @@ bool CWebPlayer::AwaitFilterLists()
+@@ -1128,7 +1143,20 @@ bool CWebPlayer::AwaitFilterLists()
        dialog->SetCanCancel(true);
        dialog->Open();
      }

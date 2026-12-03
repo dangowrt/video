@@ -293,7 +293,7 @@ Signed-off-by: Daniel Golle <daniel@makrotopia.org>
      m_host->WebViewAddUserScript(profile, name, fd, size);
 --- a/xbmc/cores/WebPlayer/WebClientManager.h
 +++ b/xbmc/cores/WebPlayer/WebClientManager.h
-@@ -230,7 +230,10 @@ private:
+@@ -242,7 +242,10 @@ private:
                          const std::string& path,
                          const std::string& extension,
                          bool scripts);
