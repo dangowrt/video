@@ -6,10 +6,16 @@
         <setting id="videoplayer.useprimedecoder" type="boolean">
           <default>true</default>
         </setting>
+        @PRIME_RENDERER@
       </group>
     </category>
   </section>
   <section id="system">
+    <category id="display">
+      <group id="1">
+        @LIMIT_GUI_SIZE@
+      </group>
+    </category>
     <category id="input">
       <group id="2">
         <setting id="input.pointerwakesscreen" type="boolean">

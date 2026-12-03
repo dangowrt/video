@@ -1,0 +1,73 @@
+#!/bin/sh
+
+[ -e /etc/config/kodi ] && exit 0
+
+. /lib/functions.sh
+
+kodi_env_add() {
+	case " $(uci -q get kodi.main.env) " in
+	*" $1 "*) ;;
+	*) uci add_list kodi.main.env="$1" ;;
+	esac
+}
+
+kodi_defaults_apply() {
+	case "$1" in
+	allwinner,sun50i-h6|\
+	allwinner,sun50i-h616|\
+	allwinner,sun50i-h618|\
+	brcm,bcm2711|\
+	rockchip,rk3568)
+		uci set kodi.main.prime_render_method='plane'
+		;;
+	rockchip,rk3588|\
+	rockchip,rk3588s)
+		uci set kodi.main.prime_render_method='egl'
+		;;
+	allwinner,sun60i-a733)
+		kodi_env_add 'PVR_I_WANT_A_BROKEN_VULKAN_DRIVER=1'
+		;;
+	esac
+}
+
+kodi_limit_gui_size() {
+	local mem_kib="$(awk '/^MemTotal:/ { print $2 }' /proc/meminfo)"
+	local ram_mib=1
+
+	while [ $((ram_mib * 1024)) -lt "$mem_kib" ]; do
+		ram_mib=$((ram_mib * 2))
+	done
+
+	if [ "$ram_mib" -lt 512 ]; then
+		uci set kodi.main.limit_gui_size='1'
+	elif [ "$ram_mib" -lt 1024 ]; then
+		uci set kodi.main.limit_gui_size='3'
+	elif [ "$ram_mib" -lt 2048 ]; then
+		uci set kodi.main.limit_gui_size='4'
+	fi
+}
+
+touch /etc/config/kodi
+uci -q batch <<EOF
+set kodi.main=kodi
+set kodi.main.data_dir='/srv/kodi'
+set kodi.main.temp_dir='/tmp/kodi'
+EOF
+
+# MemTotal rounded up to a power of two is the nominal RAM size
+kodi_limit_gui_size
+
+# compatible lists the most specific entry first; the most specific wins
+compatibles=""
+if [ -r /sys/firmware/devicetree/base/compatible ]; then
+	for compatible in $(tr '\0' ' ' < /sys/firmware/devicetree/base/compatible); do
+		compatibles="$compatible $compatibles"
+	done
+fi
+for compatible in $compatibles; do
+	kodi_defaults_apply "$compatible"
+done
+kodi_defaults_apply "$(board_name)"
+
+uci commit kodi
+exit 0

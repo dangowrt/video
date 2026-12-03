@@ -322,18 +322,20 @@ define Package/kodi/install
 	$(INSTALL_DIR) $(1)/usr/share/kodi
 	$(CP) $(PKG_INSTALL_DIR)/usr/share/kodi/* $(1)/usr/share/kodi/
 	# Kodi loads appliance.xml last and it overrides the defaults from
-	# settings.xml and linux.xml. The DRM PRIME decoder is off by default
+	# settings.xml and linux.xml; the init script renders it from the
+	# template and /etc/config/kodi. The DRM PRIME decoder is off by default
 	# upstream; it is the only hardware decoding path a GBM build has, but
 	# it would take precedence over VAAPI, so leave it alone where VAAPI
 	# is built in.
 	$(if $(findstring x86_64,$(ARCH)),,\
-		$(INSTALL_DATA) ./files/appliance.xml $(1)/usr/share/kodi/system/settings/appliance.xml)
+		$(INSTALL_DATA) ./files/appliance.xml.in $(1)/usr/share/kodi/appliance.xml.in; \
+		$(LN) /var/run/kodi/appliance.xml $(1)/usr/share/kodi/system/settings/appliance.xml)
 	$(INSTALL_DIR) $(1)/etc/init.d
 	$(INSTALL_BIN) ./files/kodi.init $(1)/etc/init.d/kodi
 	$(if $(CONFIG_USE_MUSL),$(SED) 's|^KODI_PRELOAD=""|KODI_PRELOAD=/lib/libgcompat-ifunc.so.0|' \
 		$(1)/etc/init.d/kodi)
-	$(INSTALL_DIR) $(1)/etc/config
-	$(INSTALL_DATA) ./files/kodi.config $(1)/etc/config/kodi
+	$(INSTALL_DIR) $(1)/etc/uci-defaults
+	$(INSTALL_BIN) ./files/kodi.defaults $(1)/etc/uci-defaults/kodi
 endef
 
 $(eval $(call HostBuild))

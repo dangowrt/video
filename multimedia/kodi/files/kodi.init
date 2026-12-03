@@ -23,6 +23,38 @@ kodi_temp_dir() {
 	echo "$dir"
 }
 
+kodi_appliance_render() {
+	local template=/usr/share/kodi/appliance.xml.in
+	local renderer="" limit=""
+	local method size value
+
+	[ -f "$template" ] || return 0
+
+	config_get method main prime_render_method
+	case "$method" in
+	plane) value=0 ;;
+	egl) value=1 ;;
+	"") ;;
+	*) echo "kodi: unknown prime_render_method '$method'" >&2 ;;
+	esac
+	[ -n "$value" ] && renderer="<setting id=\"videoplayer.useprimerenderer\" type=\"integer\"><default>$value</default></setting>"
+
+	config_get size main limit_gui_size
+	case "$size" in
+	[0-4]) limit="<setting id=\"videoscreen.limitguisize\" type=\"integer\"><default>$size</default></setting>" ;;
+	"") ;;
+	*) echo "kodi: unknown limit_gui_size '$size'" >&2 ;;
+	esac
+
+	mkdir -p /var/run/kodi
+	sed -e "s|@PRIME_RENDERER@|$renderer|" -e "s|@LIMIT_GUI_SIZE@|$limit|" \
+		"$template" > /var/run/kodi/appliance.xml
+}
+
+kodi_env_append() {
+	procd_append_param env "$1"
+}
+
 start_service() {
 	local data_dir="$(kodi_data_dir)"
 	local temp_dir="$(kodi_temp_dir)"
@@ -54,6 +86,9 @@ start_service() {
 	mkdir -p "$data_dir" "$temp_dir"
 	chown "$KODI_USER:$KODI_USER" "$data_dir" "$temp_dir"
 
+	config_load kodi
+	kodi_appliance_render
+
 	procd_open_instance
 	procd_set_param command /usr/lib/kodi/kodi.bin --standalone --windowing=gbm
 	procd_set_param user "$KODI_USER"
@@ -63,6 +98,9 @@ start_service() {
 	procd_set_param env HOME="$temp_dir" KODI_DATA="$data_dir" \
 		KODI_TEMP="$temp_dir" PIPEWIRE_RUNTIME_DIR=/var/run/pipewire \
 		${KODI_PRELOAD:+LD_PRELOAD="$KODI_PRELOAD"}
+	config_list_foreach main env kodi_env_append
+	[ -f /var/run/kodi/appliance.xml ] &&
+		procd_set_param file /var/run/kodi/appliance.xml
 	# Same limits the pipewire services get: libpipewire is linked into kodi
 	# and its module-rt gives the audio thread realtime priority through
 	# sched_setscheduler. Denied, it falls back to the RTKit D-Bus path,
