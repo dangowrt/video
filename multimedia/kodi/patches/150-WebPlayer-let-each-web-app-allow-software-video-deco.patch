@@ -128,7 +128,7 @@ Signed-off-by: Daniel Golle <daniel@makrotopia.org>
                          const std::string& extension,
 --- a/xbmc/platform/linux/waylandhost/WaylandHost.cpp
 +++ b/xbmc/platform/linux/waylandhost/WaylandHost.cpp
-@@ -1702,6 +1702,17 @@ void CWaylandHost::WebViewSetViewport(st
+@@ -1708,6 +1708,17 @@ void CWaylandHost::WebViewSetViewport(st
        });
  }
  

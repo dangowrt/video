@@ -73,14 +73,29 @@ them on the release tag:
   `131` (GBM atomic fallback request), `132` and `133` (GL rendering of a
   video the video plane refuses), `134` (GBM: clear the frame committed
   with a mode change), `135` (USB peripheral monitor kept across
-  filtered udev events), and the web apps with their Wayland host and
-  web player last, `136` to `147` (xbmc/xbmc#30315), which needs `101`
-  and `102`, and `132` and `133` for the same fallback of web video.
+  filtered udev events), `136` (xbmc/xbmc#31035, inherited descriptors
+  closed in spawned children), `137` (GBM: HDR and colour space modeset
+  requests that leave a switched-off display off), `138` to `140`
+  (screenshots: the composite of video shown beside the GUI, the coding
+  of an HDR composite kept, and video on a DRM plane included), `141`
+  (GBM: GUI plane without YUV formats preferred), and the web apps with
+  their Wayland host and web player last, `142` to `153`
+  (xbmc/xbmc#30315), which needs `101` and `102`, `136` for the
+  descriptors closed in its clients, `138` to `140` for the page of a
+  web app in screenshots, and `132` and `133` for the same fallback of
+  web video, followed by `154` (YUV formats first in the web video
+  format list) and `155` to `157` (shared content filter lists: the last
+  prepared generation kept across an update, the preloaded web client
+  started when a web app is installed, and preparation progress in the
+  waiting dialog, which needs `kodi_web_manager_v1` version 2 of
+  `kodi-webkit`).
 - `2xx`: changes kept downstream: LibreELEC's DRM_PRIME filter patches
   (`201`, `202`, see above), the per-add-on uplinks (`203` to `216`),
   LibreELEC's patch that keeps the target build from cross-building its
-  own TexturePacker (`217`), and the add-ons the OpenWrt packages
-  install enabled on first start (`218`, `219`).
+  own TexturePacker (`217`), the add-ons the OpenWrt packages install
+  enabled on first start (`218`, `219`), and the AFBC layouts of the
+  video plane passed to the V4L2 Request decoder (`220`), which needs
+  the `drm_formats` option of the packages feed's `ffmpeg`.
 
 ## libdvdread / libdvdnav
 

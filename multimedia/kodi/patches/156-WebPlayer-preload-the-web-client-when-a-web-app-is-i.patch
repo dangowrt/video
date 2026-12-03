@@ -1,0 +1,28 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Daniel Golle <daniel@makrotopia.org>
+Date: Tue, 1 Dec 2026 11:17:31 +0000
+Subject: [PATCH] WebPlayer: preload the web client when a web app is installed
+
+With web.preload on, Kodi starts the web client at start-up when a web
+app is installed, and the client compiles the shared content filter
+lists. A first web app installed while Kodi runs thus has its lists
+compiled only once the user opens it. Kodi also starts the preloaded
+client when a web app is installed or enabled and no client runs, so
+the lists are compiled before the app is first opened.
+
+Signed-off-by: Daniel Golle <daniel@makrotopia.org>
+---
+ xbmc/cores/WebPlayer/WebClientManager.cpp | 2 ++
+ 1 file changed, 2 insertions(+)
+
+--- a/xbmc/cores/WebPlayer/WebClientManager.cpp
++++ b/xbmc/cores/WebPlayer/WebClientManager.cpp
+@@ -521,6 +521,8 @@ void CWebClientManager::OnAddonEvent(con
+     return;
+   for (const auto& list : lists)
+     m_filterLists->Want(list);
++  if (m_state == State::ABSENT)
++    SpawnIfPreloaded();
+ }
+ 
+ std::set<std::string> CWebClientManager::WantFilterLists(const std::string& profile)

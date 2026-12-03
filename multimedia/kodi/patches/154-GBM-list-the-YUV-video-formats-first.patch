@@ -1,0 +1,102 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Daniel Golle <daniel@makrotopia.org>
+Date: Tue, 1 Dec 2026 10:30:57 +0000
+Subject: [PATCH] GBM: list the YUV video formats first
+
+A web video client takes at most KODI_WEB_VIDEO_MAX_FORMATS entries
+of GetVideoFormats(). With the linear layout of every format first, a
+display engine that offers many RGB formats can push the compressed
+YUV layouts of its video plane, such as AFBC, past that limit, so the
+client decodes to a linear layout although the plane scans out the
+compressed one.
+
+List the YUV formats first, the linear layout before the others, and
+then the RGB formats in the same order. The YUV formats are those
+SupportsYUV() looks for, now including the packed, 10-bit and AFBC
+YUV formats such as NV15 and YUV420_8BIT.
+
+Signed-off-by: Daniel Golle <daniel@makrotopia.org>
+---
+ xbmc/windowing/gbm/drm/DRMPlane.cpp | 19 +++++++++++++++----
+ xbmc/windowing/gbm/drm/DRMPlane.h   |  1 +
+ xbmc/windowing/gbm/drm/DRMUtils.cpp | 17 ++++++-----------
+ 3 files changed, 22 insertions(+), 15 deletions(-)
+
+--- a/xbmc/windowing/gbm/drm/DRMPlane.cpp
++++ b/xbmc/windowing/gbm/drm/DRMPlane.cpp
+@@ -22,10 +22,16 @@ namespace
+ {
+ 
+ constexpr std::array YuvFormats = {
+-    DRM_FORMAT_YUYV,   DRM_FORMAT_YVYU,   DRM_FORMAT_UYVY,   DRM_FORMAT_VYUY,   DRM_FORMAT_AYUV,
+-    DRM_FORMAT_NV12,   DRM_FORMAT_NV21,   DRM_FORMAT_NV16,   DRM_FORMAT_NV61,   DRM_FORMAT_NV24,
+-    DRM_FORMAT_NV42,   DRM_FORMAT_P010,   DRM_FORMAT_YUV410, DRM_FORMAT_YVU410, DRM_FORMAT_YUV411,
+-    DRM_FORMAT_YVU411, DRM_FORMAT_YUV420, DRM_FORMAT_YVU420, DRM_FORMAT_YUV422, DRM_FORMAT_YVU422,
++    DRM_FORMAT_YUYV,   DRM_FORMAT_YVYU,     DRM_FORMAT_UYVY,        DRM_FORMAT_VYUY,
++    DRM_FORMAT_AYUV,   DRM_FORMAT_XYUV8888, DRM_FORMAT_VUY888,      DRM_FORMAT_VUY101010,
++    DRM_FORMAT_Y210,   DRM_FORMAT_Y212,     DRM_FORMAT_Y216,        DRM_FORMAT_Y410,
++    DRM_FORMAT_Y412,   DRM_FORMAT_Y416,     DRM_FORMAT_YUV420_8BIT, DRM_FORMAT_YUV420_10BIT,
++    DRM_FORMAT_NV12,   DRM_FORMAT_NV21,     DRM_FORMAT_NV16,        DRM_FORMAT_NV61,
++    DRM_FORMAT_NV24,   DRM_FORMAT_NV42,     DRM_FORMAT_NV15,        DRM_FORMAT_NV20,
++    DRM_FORMAT_NV30,   DRM_FORMAT_P210,     DRM_FORMAT_P010,        DRM_FORMAT_P012,
++    DRM_FORMAT_P016,   DRM_FORMAT_P030,     DRM_FORMAT_Q410,        DRM_FORMAT_Q401,
++    DRM_FORMAT_YUV410, DRM_FORMAT_YVU410,   DRM_FORMAT_YUV411,      DRM_FORMAT_YVU411,
++    DRM_FORMAT_YUV420, DRM_FORMAT_YVU420,   DRM_FORMAT_YUV422,      DRM_FORMAT_YVU422,
+     DRM_FORMAT_YUV444, DRM_FORMAT_YVU444};
+ }
+ 
+@@ -95,6 +101,11 @@ bool CDRMPlane::SupportsYUV()
+                              [this](uint32_t format) { return SupportsFormat(format); });
+ }
+ 
++bool CDRMPlane::IsYUV(uint32_t format)
++{
++  return std::ranges::find(YuvFormats, format) != YuvFormats.end();
++}
++
+ void CDRMPlane::FindModifiers()
+ {
+   uint64_t blob_id = GetPropertyValue("IN_FORMATS").value_or(0);
+--- a/xbmc/windowing/gbm/drm/DRMPlane.h
++++ b/xbmc/windowing/gbm/drm/DRMPlane.h
+@@ -56,6 +56,7 @@ public:
+   bool SupportsFormat(uint32_t format);
+   bool SupportsFormatAndModifier(uint32_t format, uint64_t modifier);
+   bool SupportsYUV();
++  static bool IsYUV(uint32_t format);
+   bool Check(
+       uint64_t w, uint64_t h, uint32_t format, uint64_t modifier, CDRMCrtc* crtc, PlaneType type);
+   bool MoveOnTopOf(CDRMPlane* other);
+--- a/xbmc/windowing/gbm/drm/DRMUtils.cpp
++++ b/xbmc/windowing/gbm/drm/DRMUtils.cpp
+@@ -423,17 +423,6 @@ std::vector<std::pair<uint32_t, uint64_t
+     return plane->GetModifiersForFormat(format);
+   };
+ 
+-  // the linear layouts first, so that a client taking only so many entries
+-  // still gets every format a plane shows linearly
+-  for (auto* plane : planes)
+-  {
+-    for (uint32_t format : plane->GetFormats())
+-    {
+-      const std::vector<uint64_t> formatModifiers = modifiers(plane, format);
+-      if (std::ranges::find(formatModifiers, DRM_FORMAT_MOD_LINEAR) != formatModifiers.end())
+-        add(format, DRM_FORMAT_MOD_LINEAR);
+-    }
+-  }
+   for (auto* plane : planes)
+   {
+     for (uint32_t format : plane->GetFormats())
+@@ -442,6 +431,12 @@ std::vector<std::pair<uint32_t, uint64_t
+         add(format, modifier);
+     }
+   }
++
++  // YUV before RGB and the linear layout first within each, so that a client
++  // taking only so many entries still gets every YUV layout a plane shows
++  const auto order = [](const std::pair<uint32_t, uint64_t>& entry)
++  { return std::make_pair(!CDRMPlane::IsYUV(entry.first), entry.second != DRM_FORMAT_MOD_LINEAR); };
++  std::ranges::stable_sort(formats, {}, order);
+   return formats;
+ }
+ 

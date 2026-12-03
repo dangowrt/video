@@ -76,7 +76,7 @@ Signed-off-by: Daniel Golle <daniel@makrotopia.org>
  } // namespace
  
  CDRMUtils::~CDRMUtils()
-@@ -368,6 +392,78 @@ bool CDRMUtils::FindVideoAndGuiPlane(uin
+@@ -374,6 +398,78 @@ bool CDRMUtils::FindVideoAndGuiPlane(uin
    return false;
  }
  
@@ -157,7 +157,7 @@ Signed-off-by: Daniel Golle <daniel@makrotopia.org>
    std::string message;
 --- a/xbmc/windowing/gbm/drm/DRMUtils.h
 +++ b/xbmc/windowing/gbm/drm/DRMUtils.h
-@@ -75,6 +75,10 @@ public:
+@@ -76,6 +76,10 @@ public:
    // FindGuiPlane never releases a D2P video plane reservation; a caller that
    // means "video is over" states it here before revalidating the gui plane.
    void ReleaseVideoPlane() { m_video_plane = nullptr; }
