@@ -96,6 +96,20 @@ them on the release tag:
   enabled on first start (`218`, `219`), and the AFBC layouts of the
   video plane passed to the V4L2 Request decoder (`220`), which needs
   the `drm_formats` option of the packages feed's `ffmpeg`.
+- `221` to `226`: changes of upstream pull requests that apply on top
+  of all of the above, numbered on from the last patch in the order of
+  the branch: `221` (xbmc/xbmc#29346, a manually switched off display
+  woken by input and by the TV making Kodi its active source, and by
+  nothing else), `222` (xbmc/xbmc#29347, help text of the pointer
+  setting), `223` (xbmc/xbmc#30463, a comment of the cross builds),
+  `224` (xbmc/xbmc#31034, the child of a command that cannot be executed
+  exits), `225` (xbmc/xbmc#30468, software pixel formats the DRM PRIME
+  decoder cannot show left to the FFmpeg decoder) and `226` (CEC: the
+  display optionally switched off while the TV shows another source,
+  for builds with libCEC).
+- `227`: input taken by the page of a web app wakes a manually switched
+  off display under the same setting as `221`; it needs `221` and the
+  web player of `146`.
 
 ## libdvdread / libdvdnav
 

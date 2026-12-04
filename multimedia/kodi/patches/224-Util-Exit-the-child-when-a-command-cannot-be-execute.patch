@@ -1,0 +1,115 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Daniel Golle <daniel@makrotopia.org>
+Date: Thu, 3 Dec 2026 00:46:41 +0000
+Subject: [PATCH] [Util] Exit the child when a command cannot be executed
+
+CUtil::Command() forks and calls execvp() in the child. When execvp()
+fails, or when there are no arguments to execute, the child returned
+from Command() and went on as a second, single-threaded Kodi sharing
+the log, the databases and the sockets of the first. System.Exec and
+System.ExecWait with a command that does not exist got there, and
+System.ExecWait then kept the application thread in waitpid() on that
+copy.
+
+Exit the child with status 127, the status a shell reports for a
+command it cannot find, so that Command() reports a failed command to
+a caller that waits.
+
+Fixes: 45285e8a9300 ("step 3/4: Move linuxport to trunk.  How'd I get roped into this?")
+Signed-off-by: Daniel Golle <daniel@makrotopia.org>
+---
+ xbmc/Util.cpp          |  1 +
+ xbmc/test/TestUtil.cpp | 61 ++++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 62 insertions(+)
+
+--- a/xbmc/Util.cpp
++++ b/xbmc/Util.cpp
+@@ -1687,6 +1687,7 @@
+         args[i] = const_cast<char *>(arrArgs[i].c_str());
+       execvp(args[0], args);
+     }
++    _exit(127);
+   }
+   else
+   {
+--- a/xbmc/test/TestUtil.cpp
++++ b/xbmc/test/TestUtil.cpp
+@@ -29,6 +29,7 @@
+ #include "video/VideoManagerTypes.h"
+ 
+ #include <algorithm>
++#include <array>
+ #include <set>
+ #include <string>
+ #include <vector>
+@@ -36,6 +37,10 @@
+ #include <gtest/gtest-param-test.h>
+ #include <gtest/gtest.h>
+ 
++#ifdef TARGET_POSIX
++#include <unistd.h>
++#endif
++
+ using ::testing::Test;
+ using ::testing::ValuesIn;
+ using ::testing::WithParamInterface;
+@@ -1917,3 +1922,59 @@
+   tracks.insert(tracks.begin(), URIUtils::GetBlurayPlaylistPath(iso, 805));
+   EXPECT_EQ(tracks, ExtrasVideoAndAudio(iso, Extra(iso)));
+ }
++
++#if (defined(TARGET_LINUX) && !defined(TARGET_ANDROID)) || defined(TARGET_FREEBSD) || \
++    defined(TARGET_DARWIN_OSX)
++namespace
++{
++void RunCommand(const std::vector<std::string>& args,
++                bool waitExit,
++                bool& success,
++                bool& returnedInChild)
++{
++  std::array<int, 2> fds;
++  ASSERT_EQ(0, pipe(fds.data()));
++
++  const pid_t caller{getpid()};
++  success = CUtil::Command(args, waitExit);
++  if (getpid() != caller)
++  {
++    // A child that returned must not run the tests that follow
++    const char mark{1};
++    _exit(write(fds[1], &mark, 1) == 1 ? 0 : 1);
++  }
++
++  close(fds[1]);
++  char mark;
++  returnedInChild = read(fds[0], &mark, 1) == 1;
++  close(fds[0]);
++}
++} // namespace
++
++TEST(TestUtil, ACommandThatCannotBeExecutedReturnsOnlyInTheCaller)
++{
++  const std::vector<std::string> args{"/nonexistent/kodi-test-command"};
++  bool success{true};
++  bool returnedInChild{true};
++
++  ASSERT_NO_FATAL_FAILURE(RunCommand(args, true, success, returnedInChild));
++  EXPECT_FALSE(success);
++  EXPECT_FALSE(returnedInChild);
++
++  ASSERT_NO_FATAL_FAILURE(RunCommand(args, false, success, returnedInChild));
++  EXPECT_FALSE(returnedInChild);
++}
++
++TEST(TestUtil, ACommandWithoutArgumentsReturnsOnlyInTheCaller)
++{
++  bool success{true};
++  bool returnedInChild{true};
++
++  ASSERT_NO_FATAL_FAILURE(RunCommand({}, true, success, returnedInChild));
++  EXPECT_FALSE(success);
++  EXPECT_FALSE(returnedInChild);
++
++  ASSERT_NO_FATAL_FAILURE(RunCommand({}, false, success, returnedInChild));
++  EXPECT_FALSE(returnedInChild);
++}
++#endif

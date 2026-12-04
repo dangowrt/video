@@ -1,0 +1,28 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Daniel Golle <daniel@makrotopia.org>
+Date: Fri, 4 Dec 2026 00:11:03 +0000
+Subject: [PATCH] [input] name touch in the help of the pointer wake setting
+
+The help text of input.pointerwakesscreen counts a touchscreen among the
+pointing devices that report on their own. A touch is a press and wakes
+the display like a button. Say so, keep the air mouse as the example of
+motion that is dropped, and name settings.xml as the user of the string.
+
+Signed-off-by: Daniel Golle <daniel@makrotopia.org>
+---
+ addons/resource.language.en_gb/resources/strings.po | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -21495,8 +21495,9 @@
+ msgstr ""
+ 
+ #. Description of setting with label #14130 "Pointer motion wakes the display"
++#: system/settings/settings.xml
+ msgctxt "#36283"
+-msgid "Let motion from a pointing device wake the display and end the screensaver. When disabled, a key press or a button is needed, and a pointing device that reports on its own, an air mouse carried across a room or a touchscreen registering a raindrop, leaves the display as it is. Pointing devices behave normally once the display is awake."
++msgid "Let motion from a pointing device wake the display and end the screensaver. When disabled, a key press, a button or a touch on a touchscreen is needed, and a pointing device that reports motion on its own, such as an air mouse carried across a room, leaves the display as it is. Pointing devices behave normally once the display is awake."
+ msgstr ""
+ 
+ #. Description of setting with label #227 "Load audio CD information from online service"

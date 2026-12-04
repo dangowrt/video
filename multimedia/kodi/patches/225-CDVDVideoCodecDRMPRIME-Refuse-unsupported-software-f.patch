@@ -1,0 +1,42 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Daniel Golle <daniel@makrotopia.org>
+Date: Wed, 11 Nov 2026 11:55:53 +0000
+Subject: [PATCH] CDVDVideoCodecDRMPRIME: Refuse unsupported software formats
+
+Software decoders such as cinepak, qtrle and svq1 never call
+get_format(); they set their pixel format (PAL8, RGB555, RGB24, ARGB,
+YUV410P) when they are opened. Open() accepts them, GetBuffer() leaves
+their frames to the default allocator because the DMA buffer pool
+carries none of these formats, and GetPicture() then has no video
+buffer and returns VC_ERROR for every frame, so the video never shows.
+
+Fail Open() when a software decoder has set a format that
+IsSupportedSwFormat() does not cover, so that CDVDFactoryCodec falls
+back to CDVDVideoCodecFFmpeg, which converts it. A decoder with a DRM
+PRIME hardware configuration is exempt, as its format at this point is
+provisional: hevc takes it from the SPS in the extradata and negotiates
+the hardware format with the first frame.
+
+Signed-off-by: Daniel Golle <daniel@makrotopia.org>
+---
+ .../DVDCodecs/Video/DVDVideoCodecDRMPRIME.cpp            | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecDRMPRIME.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecDRMPRIME.cpp
+@@ -484,6 +484,15 @@
+     return Open(hints, options);
+   }
+ 
++  if (!pConfig && m_pCodecContext->pix_fmt != AV_PIX_FMT_NONE &&
++      !IsSupportedSwFormat(m_pCodecContext->pix_fmt))
++  {
++    CLog::LogF(LOGINFO, "decoder {} outputs unsupported pixel format {}", pCodec->name,
++               av_get_pix_fmt_name(m_pCodecContext->pix_fmt));
++    avcodec_free_context(&m_pCodecContext);
++    return false;
++  }
++
+   UpdateProcessInfo(m_pCodecContext, m_pCodecContext->pix_fmt);
+   m_processInfo.SetVideoInterlaced(false);
+   m_processInfo.SetVideoDAR(hints.aspect);

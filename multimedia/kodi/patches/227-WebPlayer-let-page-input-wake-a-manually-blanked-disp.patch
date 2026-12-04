@@ -1,0 +1,26 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Daniel Golle <daniel@makrotopia.org>
+Date: Fri, 4 Dec 2026 00:23:37 +0000
+Subject: [PATCH] WebPlayer: let page input wake a manually blanked display
+
+Input a web page takes bypasses CInputManager, so CWebPlayer wakes the
+display for it. Call WakeUpOnInput() there, as the other input paths
+do, so that powermanagement.wakemanualdpms decides whether keys,
+pointer and touch on a page end a manual blank.
+
+Signed-off-by: Daniel Golle <daniel@makrotopia.org>
+---
+ xbmc/cores/WebPlayer/WebPlayer.cpp | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+--- a/xbmc/cores/WebPlayer/WebPlayer.cpp
++++ b/xbmc/cores/WebPlayer/WebPlayer.cpp
+@@ -635,7 +635,7 @@ bool CWebPlayer::InputWakesDisplay() con
+       CServiceBroker::GetAppComponents().GetComponent<CApplicationPowerHandling>();
+   appPower->ResetSystemIdleTimer();
+   appPower->ResetScreenSaver();
+-  return appPower->WakeUpScreenSaverAndDPMS();
++  return appPower->WakeUpOnInput();
+ }
+ 
+ bool CWebPlayer::DisplayAsleep() const

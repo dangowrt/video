@@ -1,0 +1,236 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Daniel Golle <daniel@makrotopia.org>
+Date: Fri, 4 Dec 2026 00:10:21 +0000
+Subject: [PATCH] [powermanagement] wake a manually blanked display from input
+ paths
+
+powermanagement.wakemanualdpms is read in WakeUpScreenSaverAndDPMS(), so
+with the setting on every caller wakes a display that was switched off
+from the power menu, media autorun and playback start included.
+
+Add WakeUpOnInput(), which honours the setting, and call it from the
+input paths (keys, mouse, touch, controllers, event clients and JSON-RPC
+Input) and from the CEC adapter when the TV makes Kodi its active
+source. Every other caller of WakeUpScreenSaverAndDPMS() keeps the guard
+and leaves a manually blanked display off. The help text of the setting
+names CEC next to input.
+
+Signed-off-by: Daniel Golle <daniel@makrotopia.org>
+---
+ .../resources/strings.po                      |  2 +-
+ xbmc/application/AppInboundProtocol.cpp       |  2 +-
+ xbmc/application/ApplicationPowerHandling.cpp | 22 ++++++++++++++-----
+ xbmc/application/ApplicationPowerHandling.h   | 13 +++++++++++
+ xbmc/input/InertialScrollingHandler.cpp       |  2 +-
+ xbmc/input/InputManager.cpp                   |  8 +++----
+ xbmc/input/joysticks/JoystickMonitor.cpp      |  2 +-
+ xbmc/interfaces/json-rpc/InputOperations.cpp  |  2 +-
+ .../devices/PeripheralCecAdapter.cpp          |  2 +-
+ .../darwin/tvos/input/LibInputHandler.mm      |  2 +-
+ xbmc/windowing/windows/WinEventsWin32.cpp     |  2 +-
+ 11 files changed, 42 insertions(+), 17 deletions(-)
+
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -21019,7 +21019,7 @@
+ #. Description of setting with label #14129 "Wake a manually switched off display on input"
+ #: system/settings/settings.xml
+ msgctxt "#36194"
+-msgid "Let input wake a display that was switched off from the power menu. When disabled, only switching the display back on from the power menu wakes it."
++msgid "Let input, or the TV switching to this device over CEC, wake a display that was switched off from the power menu. When disabled, only switching the display back on from the power menu wakes it."
+ msgstr ""
+ 
+ #. Description of setting with label #21372 "Forced DVD player region"
+--- a/xbmc/application/AppInboundProtocol.cpp
++++ b/xbmc/application/AppInboundProtocol.cpp
+@@ -105,7 +105,7 @@
+         // Reset the screensaver
+         const auto appPower = m_pApp.GetComponent<CApplicationPowerHandling>();
+         appPower->ResetScreenSaver();
+-        appPower->WakeUpScreenSaverAndDPMS();
++        appPower->WakeUpOnInput();
+         // Send a mouse motion event with no dx,dy for getting the current guiitem selected
+         m_pApp.OnAction(CAction(ACTION_MOUSE_MOVE, 0, static_cast<float>(newEvent.focus.x),
+                                 static_cast<float>(newEvent.focus.y), 0, 0));
+--- a/xbmc/application/ApplicationPowerHandling.cpp
++++ b/xbmc/application/ApplicationPowerHandling.cpp
+@@ -130,29 +130,41 @@
+ 
+ bool CApplicationPowerHandling::WakeUpScreenSaverAndDPMS(bool bPowerOffKeyPressed /* = false */)
+ {
++  return WakeUp(bPowerOffKeyPressed, false);
++}
++
++bool CApplicationPowerHandling::WakeUpOnInput(bool powerOffKeyPressed /* = false */)
++{
++  const bool wakeManualDPMS = CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(
++      CSettings::SETTING_POWERMANAGEMENT_WAKEMANUALDPMS);
++
++  return WakeUp(powerOffKeyPressed, wakeManualDPMS);
++}
++
++bool CApplicationPowerHandling::WakeUp(bool powerOffKeyPressed, bool wakeManualDPMS)
++{
+   bool result = false;
+ 
+   // First reset DPMS, if active
+   if (m_dpmsIsActive)
+   {
+-    if (m_dpmsIsManual && !CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(
+-                              CSettings::SETTING_POWERMANAGEMENT_WAKEMANUALDPMS))
++    if (m_dpmsIsManual && !wakeManualDPMS)
+       return false;
+ 
+     //! @todo if screensaver lock is specified but screensaver is not active
+     //! (DPMS came first), activate screensaver now.
+     ToggleDPMS(m_dpmsIsManual);
+     ResetScreenSaverTimer();
+-    result = !m_screensaverActive || WakeUpScreenSaver(bPowerOffKeyPressed);
++    result = !m_screensaverActive || WakeUpScreenSaver(powerOffKeyPressed);
+   }
+   else if (m_screensaverActive)
+-    result = WakeUpScreenSaver(bPowerOffKeyPressed);
++    result = WakeUpScreenSaver(powerOffKeyPressed);
+ 
+   if (result)
+   {
+     // allow listeners to ignore the deactivation if it precedes a powerdown/suspend etc
+     CVariant data(CVariant::VariantTypeObject);
+-    data["shuttingdown"] = bPowerOffKeyPressed;
++    data["shuttingdown"] = powerOffKeyPressed;
+     CServiceBroker::GetAnnouncementManager()->Announce(ANNOUNCEMENT::GUI,
+                                                        "OnScreensaverDeactivated", data);
+   }
+--- a/xbmc/application/ApplicationPowerHandling.h
++++ b/xbmc/application/ApplicationPowerHandling.h
+@@ -63,6 +63,18 @@
+   // Wakes up from the screensaver and / or DPMS. Returns true if woken up.
+   bool WakeUpScreenSaverAndDPMS(bool bPowerOffKeyPressed = false);
+ 
++  /*!
++   * \brief Wake up from the screensaver and / or DPMS in response to user input.
++   *
++   * Does what WakeUpScreenSaverAndDPMS() does and, if the setting
++   * powermanagement.wakemanualdpms is enabled, also wakes a display that was
++   * switched off manually.
++   *
++   * \param powerOffKeyPressed the input is going to power the system off
++   * \return true if woken up
++   */
++  bool WakeUpOnInput(bool powerOffKeyPressed = false);
++
+   bool OnSettingChanged(const CSetting& setting);
+   bool OnSettingAction(const CSetting& setting);
+ 
+@@ -74,6 +86,7 @@
+   void InhibitScreenSaver(bool inhibit);
+   void ResetScreenSaverTimer();
+   bool WakeUpScreenSaver(bool bPowerOffKeyPressed = false);
++  bool WakeUp(bool powerOffKeyPressed, bool wakeManualDPMS);
+   void StopVideoWhileDPMS();
+ 
+   void InhibitIdleShutdown(bool inhibit);
+--- a/xbmc/input/InertialScrollingHandler.cpp
++++ b/xbmc/input/InertialScrollingHandler.cpp
+@@ -89,7 +89,7 @@
+     auto& components = CServiceBroker::GetAppComponents();
+     const auto appPower = components.GetComponent<CApplicationPowerHandling>();
+     appPower->ResetScreenSaver();
+-    appPower->WakeUpScreenSaverAndDPMS();
++    appPower->WakeUpOnInput();
+   }
+   else if (action->GetID() == ACTION_GESTURE_END &&
+            !m_panPoints.empty()) // do we need to animate inertial scrolling?
+--- a/xbmc/input/InputManager.cpp
++++ b/xbmc/input/InputManager.cpp
+@@ -135,7 +135,7 @@
+   appPower->ResetSystemIdleTimer();
+   appPower->ResetScreenSaver();
+ 
+-  if (appPower->WakeUpScreenSaverAndDPMS())
++  if (appPower->WakeUpOnInput())
+     return true;
+ 
+   // Retrieve the corresponding action
+@@ -192,7 +192,7 @@
+     const auto appPower = components.GetComponent<CApplicationPowerHandling>();
+     appPower->ResetSystemIdleTimer();
+     appPower->ResetScreenSaver();
+-    appPower->WakeUpScreenSaverAndDPMS();
++    appPower->WakeUpOnInput();
+   }
+ 
+   // now handle any buttons or axis
+@@ -233,7 +233,7 @@
+           appPower->ResetScreenSaver();
+ 
+           // in case we wokeup the screensaver or screen - eat that action...
+-          if (appPower->WakeUpScreenSaverAndDPMS())
++          if (appPower->WakeUpOnInput())
+             return true;
+ 
+           m_Mouse.SetActive(false);
+@@ -630,7 +630,7 @@
+   appPower->ResetScreenSaver();
+ 
+   // allow some keys to be processed while the screensaver is active
+-  if (appPower->WakeUpScreenSaverAndDPMS(processKey) && !processKey)
++  if (appPower->WakeUpOnInput(processKey) && !processKey)
+   {
+     CLog::LogF(LOGDEBUG, "{} pressed, screen saver/dpms woken up",
+                m_Keyboard.GetKeyName(key.GetButtonCode()));
+--- a/xbmc/input/joysticks/JoystickMonitor.cpp
++++ b/xbmc/input/joysticks/JoystickMonitor.cpp
+@@ -105,7 +105,7 @@
+   const auto appPower = components.GetComponent<CApplicationPowerHandling>();
+   appPower->ResetSystemIdleTimer();
+   appPower->ResetScreenSaver();
+-  return appPower->WakeUpScreenSaverAndDPMS();
++  return appPower->WakeUpOnInput();
+ 
+   return true;
+ }
+--- a/xbmc/interfaces/json-rpc/InputOperations.cpp
++++ b/xbmc/interfaces/json-rpc/InputOperations.cpp
+@@ -33,7 +33,7 @@
+   auto& components = CServiceBroker::GetAppComponents();
+   const auto appPower = components.GetComponent<CApplicationPowerHandling>();
+   appPower->ResetScreenSaver();
+-  return appPower->WakeUpScreenSaverAndDPMS();
++  return appPower->WakeUpOnInput();
+ }
+ 
+ JSONRPC_STATUS CInputOperations::SendAction(int actionID, bool wakeScreensaver /* = true */, bool waitResult /* = false */)
+--- a/xbmc/peripherals/devices/PeripheralCecAdapter.cpp
++++ b/xbmc/peripherals/devices/PeripheralCecAdapter.cpp
+@@ -1333,7 +1333,7 @@
+   {
+     auto& components = CServiceBroker::GetAppComponents();
+     const auto appPower = components.GetComponent<CApplicationPowerHandling>();
+-    appPower->WakeUpScreenSaverAndDPMS();
++    appPower->WakeUpOnInput();
+   }
+ 
+   if (adapter->GetSettingInt("pause_or_stop_playback_on_deactivate") != LOCALISED_ID_NONE)
+--- a/xbmc/platform/darwin/tvos/input/LibInputHandler.mm
++++ b/xbmc/platform/darwin/tvos/input/LibInputHandler.mm
+@@ -48,7 +48,7 @@
+     appPower->ResetScreenSaver();
+ 
+     // in case we wokeup the screensaver or screen - eat that action...
+-    if (appPower->WakeUpScreenSaverAndDPMS())
++    if (appPower->WakeUpOnInput())
+       return;
+     CServiceBroker::GetInputManager().QueueAction(CAction(actionID, 1.0f, 0.0f, actionName));
+   }
+--- a/xbmc/windowing/windows/WinEventsWin32.cpp
++++ b/xbmc/windowing/windows/WinEventsWin32.cpp
+@@ -462,7 +462,7 @@
+ 
+       // If we were currently in the screen saver wake up and don't process the
+       // appcommand
+-      if (appPower->WakeUpScreenSaverAndDPMS())
++      if (appPower->WakeUpOnInput())
+         return true;
+ 
+       // Retrieve the action associated with this appcommand from the mapping table

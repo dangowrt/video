@@ -1,0 +1,109 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Daniel Golle <daniel@makrotopia.org>
+Date: Sat, 14 Nov 2026 12:26:20 +0000
+Subject: [PATCH] [peripherals][cec] optionally switch off display on
+ deactivation
+
+When the TV switches to another source, Kodi keeps driving its HDMI
+output although nothing shows it. libCEC reports that change through the
+source-activated callback, which so far only pauses or stops playback.
+
+Add the CEC adapter setting display_off_on_deactivate, off by default.
+With it on, losing the active source enters DPMS through the new
+CApplicationPowerHandling::ActivateDPMS(), as an idle blank and not a
+manual one, so input and the source becoming active again switch the
+display back on the way they do after idle blanking.
+
+Signed-off-by: Daniel Golle <daniel@makrotopia.org>
+---
+ .../resource.language.en_gb/resources/strings.po |  8 +++++++-
+ system/peripherals.xml                           |  1 +
+ xbmc/application/ApplicationPowerHandling.cpp    | 16 ++++++++++++++++
+ xbmc/application/ApplicationPowerHandling.h      |  8 ++++++++
+ .../peripherals/devices/PeripheralCecAdapter.cpp |  6 ++++++
+ 5 files changed, 38 insertions(+), 1 deletion(-)
+
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -20448,7 +20448,13 @@
+ msgid "Stop video playback when the display switches off, after the idle time or from the power menu, as a television does. Music keeps playing."
+ msgstr ""
+ 
+-#empty strings from id 36061 to 36095
++#. Label of CEC setting display_off_on_deactivate: whether Kodi switches its display output off while the TV shows another source
++#: system/peripherals.xml
++msgctxt "#36061"
++msgid "Switch off display when switching to another source"
++msgstr ""
++
++#empty strings from id 36062 to 36095
+ 
+ #. Label of setting "System / Display / Use system HDR/SDR brightness balance"
+ #: system/settings/settings.xml
+--- a/system/peripherals.xml
++++ b/system/peripherals.xml
+@@ -36,6 +36,7 @@
+     <setting key="button_repeat_rate_ms" type="int" min="0" max="250" step="10" value="0" label="36048" order="18" />
+     <setting key="button_release_delay_ms" type="int" min="0" max="500" step="50" value="0" label="36049" order="19" />
+     <setting key="device_type" type="enum" value="36051" label="36013" lvalues="36051|36052|36053" order="20" />
++    <setting key="display_off_on_deactivate" type="bool" value="0" label="36061" order="21" />
+     <setting key="appearance" type="addon" addontype="kodi.game.controller" value="game.controller.cec.adapter" configurable="0"/>
+   </peripheral>
+ 
+--- a/xbmc/application/ApplicationPowerHandling.cpp
++++ b/xbmc/application/ApplicationPowerHandling.cpp
+@@ -128,6 +128,22 @@
+   return false;
+ }
+ 
++bool CApplicationPowerHandling::ActivateDPMS()
++{
++  if (m_dpmsIsActive)
++    return false;
++
++  const auto winSystem = CServiceBroker::GetWinSystem();
++  if (!winSystem)
++    return false;
++
++  const std::shared_ptr<CDPMSSupport> dpms = winSystem->GetDPMSManager();
++  if (!dpms || !dpms->IsSupported())
++    return false;
++
++  return ToggleDPMS(false);
++}
++
+ bool CApplicationPowerHandling::WakeUpScreenSaverAndDPMS(bool bPowerOffKeyPressed /* = false */)
+ {
+   return WakeUp(bPowerOffKeyPressed, false);
+--- a/xbmc/application/ApplicationPowerHandling.h
++++ b/xbmc/application/ApplicationPowerHandling.h
+@@ -60,6 +60,14 @@
+   bool IsDPMSActive() const { return m_dpmsIsActive; }
+   bool ToggleDPMS(bool manual);
+ 
++  /*!
++   * \brief Switch the display off as an idle blank would, so that anything
++   *        that wakes from idle DPMS switches it back on.
++   *
++   * \return true if the display was switched off
++   */
++  bool ActivateDPMS();
++
+   // Wakes up from the screensaver and / or DPMS. Returns true if woken up.
+   bool WakeUpScreenSaverAndDPMS(bool bPowerOffKeyPressed = false);
+ 
+--- a/xbmc/peripherals/devices/PeripheralCecAdapter.cpp
++++ b/xbmc/peripherals/devices/PeripheralCecAdapter.cpp
+@@ -1335,6 +1335,12 @@
+     const auto appPower = components.GetComponent<CApplicationPowerHandling>();
+     appPower->WakeUpOnInput();
+   }
++  else if (adapter->GetSettingBool("display_off_on_deactivate"))
++  {
++    auto& components = CServiceBroker::GetAppComponents();
++    const auto appPower = components.GetComponent<CApplicationPowerHandling>();
++    appPower->ActivateDPMS();
++  }
+ 
+   if (adapter->GetSettingInt("pause_or_stop_playback_on_deactivate") != LOCALISED_ID_NONE)
+   {
