@@ -365,7 +365,7 @@ Signed-off-by: Daniel Golle <daniel@makrotopia.org>
    m_observer.OnWebViewUrl(view.profile, url);
 --- a/xbmc/platform/linux/waylandhost/WaylandHost.h
 +++ b/xbmc/platform/linux/waylandhost/WaylandHost.h
-@@ -90,6 +90,12 @@ public:
+@@ -91,6 +91,12 @@ public:
    virtual void OnWebViewCreated(const std::string& profile, CWaylandSurface& surface) {}
    virtual void OnWebViewUnavailable(const std::string& profile, const std::string& message) {}
    virtual void OnWebFilterListPrepared(const std::string& name, bool prepared) {}
@@ -378,7 +378,7 @@ Signed-off-by: Daniel Golle <daniel@makrotopia.org>
    virtual void OnWebViewUrl(const std::string& profile, const std::string& url) {}
    virtual void OnWebViewTitle(const std::string& profile, const std::string& title) {}
    virtual void OnWebViewProgress(const std::string& profile, uint32_t percent) {}
-@@ -131,6 +137,12 @@ enum class WebViewError
+@@ -132,6 +138,12 @@ enum class WebViewError
    CONFIG_FAILED,
  };
  
@@ -391,7 +391,7 @@ Signed-off-by: Daniel Golle <daniel@makrotopia.org>
  struct WaylandHostConfig
  {
    int32_t width{0};
-@@ -314,6 +326,7 @@ public:
+@@ -315,6 +327,7 @@ public:
                         wl_resource* surfaceResource);
    void OnWebViewUnavailable(const char* profile, const char* message);
    void OnWebFilterListPrepared(const char* name, bool prepared);

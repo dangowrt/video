@@ -21,6 +21,18 @@ screen's mode and physical size, and when the display is reset for a new
 mode every output gets the new mode and every surface a configure for
 the new size.
 
+A text input keeps one state for as long as it is enabled: the
+surrounding text, content type and caret rectangle a client sends stay
+in place across further enable requests and are reset when the client
+disables the text input or the keyboard focus changes. That is Mutter's
+behaviour, which WPE WebKit is written against: its second enable
+request asks for the on-screen keyboard and carries no state. The enable
+request as zwp_text_input_v3 words it resets the state every time. Text
+from Kodi's keyboard replaces the surrounding text the client last
+reported: the host asks the client to delete the bytes before and after
+the selection, which is how the protocol counts the lengths, and the
+committed text takes the place of the selection.
+
 The host also serves kodi_web_v1, a protocol through which Kodi drives a
 web browser it hosts: the browser creates one view per profile, a
 hermetic set of cookies and storage, only when Kodi asks for it. Kodi
@@ -39,12 +51,12 @@ Signed-off-by: Daniel Golle <daniel@makrotopia.org>
  .../platform/linux/waylandhost/CMakeLists.txt |   34 +
  .../linux/waylandhost/WaylandBuffer.cpp       |   65 +
  .../linux/waylandhost/WaylandBuffer.h         |   96 +
- .../linux/waylandhost/WaylandHost.cpp         | 2389 +++++++++++++++++
- xbmc/platform/linux/waylandhost/WaylandHost.h |  466 ++++
+ .../linux/waylandhost/WaylandHost.cpp         | 2393 +++++++++++++++++
+ xbmc/platform/linux/waylandhost/WaylandHost.h |  470 ++++
  .../linux/waylandhost/WaylandSurface.cpp      |  245 ++
  .../linux/waylandhost/WaylandSurface.h        |  101 +
  .../waylandhost/protocol/kodi-web-v1.xml      |  440 +++
- 9 files changed, 3837 insertions(+)
+ 9 files changed, 3845 insertions(+)
  create mode 100644 cmake/treedata/optional/common/waylandserver.txt
  create mode 100644 xbmc/platform/linux/waylandhost/CMakeLists.txt
  create mode 100644 xbmc/platform/linux/waylandhost/WaylandBuffer.cpp
@@ -265,7 +277,7 @@ Signed-off-by: Daniel Golle <daniel@makrotopia.org>
 +} // namespace KODI
 --- /dev/null
 +++ b/xbmc/platform/linux/waylandhost/WaylandHost.cpp
-@@ -0,0 +1,2389 @@
+@@ -0,0 +1,2393 @@
 +/*
 + *  Copyright (C) 2026 Team Kodi
 + *  This file is part of Kodi - https://kodi.tv
@@ -937,10 +949,10 @@ Signed-off-by: Daniel Golle <daniel@makrotopia.org>
 +}
 +
 +void TextInputSetSurroundingText(
-+    wl_client*, wl_resource* resource, const char* text, int32_t cursor, int32_t)
++    wl_client*, wl_resource* resource, const char* text, int32_t cursor, int32_t anchor)
 +{
 +  if (auto* input = TextInputOf(resource))
-+    input->host->OnTextInputSurroundingText(*input, text, cursor);
++    input->host->OnTextInputSurroundingText(*input, text, cursor, anchor);
 +}
 +
 +void TextInputSetContentType(wl_client*, wl_resource* resource, uint32_t hint, uint32_t purpose)
@@ -2256,6 +2268,7 @@ Signed-off-by: Daniel Golle <daniel@makrotopia.org>
 +  {
 +    if (wl_resource_get_client(input.resource) != client)
 +      continue;
++    OnTextInputEnable(input, false);
 +    if (entered)
 +      zwp_text_input_v3_send_enter(input.resource, surface->GetResource());
 +    else
@@ -2284,28 +2297,25 @@ Signed-off-by: Daniel Golle <daniel@makrotopia.org>
 +
 +void CWaylandHost::OnTextInputEnable(TextInput& input, bool enable)
 +{
-+  input.pending.enabled = enable;
 +  if (!enable)
 +  {
++    input.pending = {};
 +    input.enableRequests = 0;
 +    return;
 +  }
 +
++  input.pending.enabled = true;
 +  ++input.enableRequests;
-+  input.pending.surrounding.clear();
-+  input.pending.cursor = 0;
-+  input.pending.hint = 0;
-+  input.pending.purpose = 0;
-+  input.pending.caretX = 0;
-+  input.pending.caretY = 0;
-+  input.pending.caretWidth = 0;
-+  input.pending.caretHeight = 0;
 +}
 +
-+void CWaylandHost::OnTextInputSurroundingText(TextInput& input, const char* text, int32_t cursor)
++void CWaylandHost::OnTextInputSurroundingText(TextInput& input,
++                                              const char* text,
++                                              int32_t cursor,
++                                              int32_t anchor)
 +{
 +  input.pending.surrounding = text ? text : "";
 +  input.pending.cursor = cursor;
++  input.pending.anchor = anchor;
 +}
 +
 +void CWaylandHost::OnTextInputContentType(TextInput& input, uint32_t hint, uint32_t purpose)
@@ -2367,18 +2377,24 @@ Signed-off-by: Daniel Golle <daniel@makrotopia.org>
 +         purpose == ZWP_TEXT_INPUT_V3_CONTENT_PURPOSE_PIN;
 +}
 +
-+void CWaylandHost::TextInputCommit(std::string text, uint32_t deleteBefore, uint32_t deleteAfter)
++void CWaylandHost::TextInputCommit(std::string text)
 +{
 +  Post(
-+      [this, text = std::move(text), deleteBefore, deleteAfter]()
++      [this, text = std::move(text)]()
 +      {
 +        for (TextInput& input : m_textInputs)
 +        {
 +          if (!input.current.enabled)
 +            continue;
-+          if (deleteBefore || deleteAfter)
-+            zwp_text_input_v3_send_delete_surrounding_text(input.resource, deleteBefore,
-+                                                           deleteAfter);
++          const auto size = static_cast<uint32_t>(input.current.surrounding.size());
++          const uint32_t cursor =
++              std::min(static_cast<uint32_t>(std::max<int32_t>(input.current.cursor, 0)), size);
++          const uint32_t anchor =
++              std::min(static_cast<uint32_t>(std::max<int32_t>(input.current.anchor, 0)), size);
++          const uint32_t before = std::min(cursor, anchor);
++          const uint32_t after = size - std::max(cursor, anchor);
++          if (before || after)
++            zwp_text_input_v3_send_delete_surrounding_text(input.resource, before, after);
 +          zwp_text_input_v3_send_commit_string(input.resource, text.c_str());
 +          zwp_text_input_v3_send_done(input.resource, input.serial);
 +        }
@@ -2657,7 +2673,7 @@ Signed-off-by: Daniel Golle <daniel@makrotopia.org>
 +}
 --- /dev/null
 +++ b/xbmc/platform/linux/waylandhost/WaylandHost.h
-@@ -0,0 +1,466 @@
+@@ -0,0 +1,470 @@
 +/*
 + *  Copyright (C) 2026 Team Kodi
 + *  This file is part of Kodi - https://kodi.tv
@@ -2703,14 +2719,15 @@ Signed-off-by: Daniel Golle <daniel@makrotopia.org>
 +
 +/*!
 + * \brief What the focused page tells about its text input: the text around
-+ * the caret with the caret's byte offset, the content type and the caret
-+ * rectangle in surface coordinates
++ * the caret with the byte offsets of the caret and of the selection anchor,
++ * the content type and the caret rectangle in surface coordinates
 + */
 +struct TextInputState
 +{
 +  bool enabled{false};
 +  std::string surrounding;
 +  int32_t cursor{0};
++  int32_t anchor{0};
 +  uint32_t hint{0};
 +  uint32_t purpose{0};
 +  int32_t caretX{0};
@@ -2909,10 +2926,10 @@ Signed-off-by: Daniel Golle <daniel@makrotopia.org>
 +  void WebViewSetViewport(std::string profile, uint32_t width, uint32_t height);
 +
 +  /*!
-+   * \brief Replace the text around the cursor of the enabled text input;
++   * \brief Replace the surrounding text the enabled text input last reported;
 +   * any thread
 +   */
-+  void TextInputCommit(std::string text, uint32_t deleteBefore, uint32_t deleteAfter);
++  void TextInputCommit(std::string text);
 +
 +  /*!
 +   * \brief Hand the client a script or filter; the host owns the descriptor
@@ -2984,7 +3001,10 @@ Signed-off-by: Daniel Golle <daniel@makrotopia.org>
 +  void OnWebViewResourceDestroyed(WebView& view);
 +  void AddTextInput(wl_client* client, uint32_t version, uint32_t id);
 +  void OnTextInputEnable(TextInput& input, bool enable);
-+  void OnTextInputSurroundingText(TextInput& input, const char* text, int32_t cursor);
++  void OnTextInputSurroundingText(TextInput& input,
++                                  const char* text,
++                                  int32_t cursor,
++                                  int32_t anchor);
 +  void OnTextInputContentType(TextInput& input, uint32_t hint, uint32_t purpose);
 +  void OnTextInputCursorRectangle(
 +      TextInput& input, int32_t x, int32_t y, int32_t width, int32_t height);

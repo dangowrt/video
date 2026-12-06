@@ -148,14 +148,14 @@ Signed-off-by: Daniel Golle <daniel@makrotopia.org>
                                          int fd,
 --- a/xbmc/platform/linux/waylandhost/WaylandHost.h
 +++ b/xbmc/platform/linux/waylandhost/WaylandHost.h
-@@ -247,6 +247,7 @@ public:
+@@ -248,6 +248,7 @@ public:
    void WebViewClose(std::string profile);
    void WebViewSetUserAgent(std::string profile, std::string userAgent);
    void WebViewSetViewport(std::string profile, uint32_t width, uint32_t height);
 +  void WebViewSetSoftwareVideoDecoding(std::string profile, bool allowed);
  
    /*!
-    * \brief Replace the text around the cursor of the enabled text input;
+    * \brief Replace the surrounding text the enabled text input last reported;
 --- a/xbmc/platform/linux/waylandhost/protocol/kodi-web-v1.xml
 +++ b/xbmc/platform/linux/waylandhost/protocol/kodi-web-v1.xml
 @@ -436,5 +436,18 @@

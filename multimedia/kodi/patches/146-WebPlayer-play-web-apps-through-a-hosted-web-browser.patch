@@ -21,10 +21,12 @@ learns the screen's physical size and whether the user's language is
 written right to left, so that it can tell a swipe in from the screen's
 edge. While a text field of the page has the focus and no keyboard is
 attached, Select opens Kodi's keyboard along the bottom of the screen;
-what is typed there goes to the field at once, and Back closes the
-keyboard. Input the page takes counts as activity as Kodi's own input
-does: it resets the idle timers, and a key that wakes the display does
-nothing else. The browser's audio plays through Kodi's audio engine over
+it starts from the field's text, or empty on a hidden field such as a
+password, whose text the first key replaces as a whole. What is typed
+there goes to the field at once, and Back closes the keyboard. Input
+the page takes counts as activity as Kodi's own input does: it resets
+the idle timers, and a key that wakes the display does nothing else.
+The browser's audio plays through Kodi's audio engine over
 a socket of its own, and pages decrypt with the CDM inputstream.adaptive
 installed. The player starts out paused and lists no media while the
 user browses; it announces pause and resume as the page's media stops
@@ -120,8 +122,8 @@ Signed-off-by: Daniel Golle <daniel@makrotopia.org>
  xbmc/cores/WebPlayer/WebApp.h                 |   35 +
  xbmc/cores/WebPlayer/WebAudioServer.cpp       |  796 ++++++++++++
  xbmc/cores/WebPlayer/WebAudioServer.h         |  136 ++
- xbmc/cores/WebPlayer/WebClientManager.cpp     | 1126 +++++++++++++++++
- xbmc/cores/WebPlayer/WebClientManager.h       |  278 ++++
+ xbmc/cores/WebPlayer/WebClientManager.cpp     | 1119 +++++++++++++++++
+ xbmc/cores/WebPlayer/WebClientManager.h       |  276 ++++
  xbmc/cores/WebPlayer/WebLayerBridge.cpp       |  273 ++++
  xbmc/cores/WebPlayer/WebLayerBridge.h         |   97 ++
  xbmc/cores/WebPlayer/WebPlayer.cpp            | 1058 ++++++++++++++++
@@ -132,7 +134,7 @@ Signed-off-by: Daniel Golle <daniel@makrotopia.org>
  xbmc/cores/WebPlayer/WebVideoServer.cpp       |  437 +++++++
  xbmc/cores/WebPlayer/WebVideoServer.h         |  178 +++
  xbmc/cores/WebPlayer/kodi-web-audio.h         |  175 +++
- xbmc/cores/WebPlayer/kodi-web-video.h         |  140 ++
+ xbmc/cores/WebPlayer/kodi-web-video.h         |  140 +++
  .../playercorefactory/PlayerCoreConfig.cpp    |    9 +
  .../playercorefactory/PlayerCoreFactory.cpp   |   11 +
  xbmc/filesystem/AddonsDirectory.cpp           |   16 +-
@@ -156,7 +158,7 @@ Signed-off-by: Daniel Golle <daniel@makrotopia.org>
  xbmc/utils/ExecString.cpp                     |    2 +
  xbmc/utils/Screenshot.cpp                     |    6 +-
  xbmc/windows/GUIMediaWindow.cpp               |    9 +
- 71 files changed, 6725 insertions(+), 60 deletions(-)
+ 71 files changed, 6716 insertions(+), 60 deletions(-)
  create mode 100644 addons/kodi.webapp/addon.xml
  create mode 100644 addons/skin.estuary/xml/DialogWebKeyboard.xml
  create mode 100644 addons/skin.estuary/xml/DialogWebOSD.xml
@@ -2956,7 +2958,7 @@ Signed-off-by: Daniel Golle <daniel@makrotopia.org>
 +} // namespace KODI
 --- /dev/null
 +++ b/xbmc/cores/WebPlayer/WebClientManager.cpp
-@@ -0,0 +1,1126 @@
+@@ -0,0 +1,1119 @@
 +/*
 + *  Copyright (C) 2026 Team Kodi
 + *  This file is part of Kodi - https://kodi.tv
@@ -3981,13 +3983,10 @@ Signed-off-by: Daniel Golle <daniel@makrotopia.org>
 +  if (m_keyboardOpen)
 +    return true;
 +
-+  const std::string text = m_textInput.surrounding;
 +  const bool hidden = m_textInput.IsHidden();
++  const std::string text = hidden ? std::string() : m_textInput.surrounding;
 +  m_keyboardOpen = true;
 +  m_keyboardText = text;
-+  m_replaceBefore = static_cast<uint32_t>(std::max<int32_t>(m_textInput.cursor, 0));
-+  m_replaceAfter =
-+      static_cast<uint32_t>(text.size() > m_replaceBefore ? text.size() - m_replaceBefore : 0);
 +  m_coveredTop = std::numeric_limits<int32_t>::max();
 +  m_scrolledCaretY = std::numeric_limits<int32_t>::min();
 +  lock.unlock();
@@ -4032,15 +4031,11 @@ Signed-off-by: Daniel Golle <daniel@makrotopia.org>
 +  std::unique_lock lock(m_lock);
 +  if (!m_keyboardOpen || text == m_keyboardText)
 +    return;
-+  const uint32_t before = m_replaceBefore;
-+  const uint32_t after = m_replaceAfter;
 +  m_keyboardText = text;
-+  m_replaceBefore = static_cast<uint32_t>(text.size());
-+  m_replaceAfter = 0;
 +  lock.unlock();
 +
 +  if (m_host)
-+    m_host->TextInputCommit(text, before, after);
++    m_host->TextInputCommit(text);
 +}
 +
 +void CWebClientManager::OnKeyboardDone()
@@ -4085,7 +4080,7 @@ Signed-off-by: Daniel Golle <daniel@makrotopia.org>
 +}
 --- /dev/null
 +++ b/xbmc/cores/WebPlayer/WebClientManager.h
-@@ -0,0 +1,278 @@
+@@ -0,0 +1,276 @@
 +/*
 + *  Copyright (C) 2026 Team Kodi
 + *  This file is part of Kodi - https://kodi.tv
@@ -4333,8 +4328,6 @@ Signed-off-by: Daniel Golle <daniel@makrotopia.org>
 +  bool m_textInputActive{false};
 +  WAYLANDHOST::TextInputState m_textInput;
 +  std::string m_keyboardText;
-+  uint32_t m_replaceBefore{0};
-+  uint32_t m_replaceAfter{0};
 +  int32_t m_coveredTop{0};
 +  int32_t m_scrolledCaretY{0};
 +};
