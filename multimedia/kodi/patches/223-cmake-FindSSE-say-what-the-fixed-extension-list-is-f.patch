@@ -14,7 +14,7 @@ Signed-off-by: Daniel Golle <daniel@makrotopia.org>
 
 --- a/cmake/modules/FindSSE.cmake
 +++ b/cmake/modules/FindSSE.cmake
-@@ -5,7 +5,7 @@
+@@ -5,7 +5,7 @@ include(TestCXXAcceptsFlag)
  if(CMAKE_SYSTEM_NAME MATCHES "Linux")
     if(CPU MATCHES "x86_64" OR CPU MATCHES "i.86")
       # cross compiling: the build host's CPU says nothing about the target,

@@ -24,7 +24,7 @@ Signed-off-by: Daniel Golle <daniel@makrotopia.org>
 
 --- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecDRMPRIME.cpp
 +++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecDRMPRIME.cpp
-@@ -484,6 +484,15 @@
+@@ -484,6 +484,15 @@ bool CDVDVideoCodecDRMPRIME::Open(CDVDSt
      return Open(hints, options);
    }
  

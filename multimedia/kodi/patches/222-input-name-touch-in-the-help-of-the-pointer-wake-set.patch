@@ -15,7 +15,7 @@ Signed-off-by: Daniel Golle <daniel@makrotopia.org>
 
 --- a/addons/resource.language.en_gb/resources/strings.po
 +++ b/addons/resource.language.en_gb/resources/strings.po
-@@ -21495,8 +21495,9 @@
+@@ -21495,8 +21495,9 @@ msgid "This category contains the settin
  msgstr ""
  
  #. Description of setting with label #14130 "Pointer motion wakes the display"

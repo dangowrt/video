@@ -24,7 +24,7 @@ Signed-off-by: Daniel Golle <daniel@makrotopia.org>
 
 --- a/xbmc/Util.cpp
 +++ b/xbmc/Util.cpp
-@@ -1687,6 +1687,7 @@
+@@ -1687,6 +1687,7 @@ bool CUtil::Command(const std::vector<st
          args[i] = const_cast<char *>(arrArgs[i].c_str());
        execvp(args[0], args);
      }
@@ -53,7 +53,7 @@ Signed-off-by: Daniel Golle <daniel@makrotopia.org>
  using ::testing::Test;
  using ::testing::ValuesIn;
  using ::testing::WithParamInterface;
-@@ -1917,3 +1922,59 @@
+@@ -1917,3 +1922,59 @@ TEST_F(TestVersionAudioUsingAll, AnExtra
    tracks.insert(tracks.begin(), URIUtils::GetBlurayPlaylistPath(iso, 805));
    EXPECT_EQ(tracks, ExtrasVideoAndAudio(iso, Extra(iso)));
  }

@@ -32,7 +32,7 @@ Signed-off-by: Daniel Golle <daniel@makrotopia.org>
 
 --- a/addons/resource.language.en_gb/resources/strings.po
 +++ b/addons/resource.language.en_gb/resources/strings.po
-@@ -21019,7 +21019,7 @@
+@@ -21019,7 +21019,7 @@ msgstr ""
  #. Description of setting with label #14129 "Wake a manually switched off display on input"
  #: system/settings/settings.xml
  msgctxt "#36194"
@@ -43,7 +43,7 @@ Signed-off-by: Daniel Golle <daniel@makrotopia.org>
  #. Description of setting with label #21372 "Forced DVD player region"
 --- a/xbmc/application/AppInboundProtocol.cpp
 +++ b/xbmc/application/AppInboundProtocol.cpp
-@@ -105,7 +105,7 @@
+@@ -105,7 +105,7 @@ void CAppInboundProtocol::HandleEvents()
          // Reset the screensaver
          const auto appPower = m_pApp.GetComponent<CApplicationPowerHandling>();
          appPower->ResetScreenSaver();
@@ -54,7 +54,7 @@ Signed-off-by: Daniel Golle <daniel@makrotopia.org>
                                  static_cast<float>(newEvent.focus.y), 0, 0));
 --- a/xbmc/application/ApplicationPowerHandling.cpp
 +++ b/xbmc/application/ApplicationPowerHandling.cpp
-@@ -130,29 +130,41 @@
+@@ -130,29 +130,41 @@ bool CApplicationPowerHandling::ToggleDP
  
  bool CApplicationPowerHandling::WakeUpScreenSaverAndDPMS(bool bPowerOffKeyPressed /* = false */)
  {
@@ -103,7 +103,7 @@ Signed-off-by: Daniel Golle <daniel@makrotopia.org>
    }
 --- a/xbmc/application/ApplicationPowerHandling.h
 +++ b/xbmc/application/ApplicationPowerHandling.h
-@@ -63,6 +63,18 @@
+@@ -63,6 +63,18 @@ public:
    // Wakes up from the screensaver and / or DPMS. Returns true if woken up.
    bool WakeUpScreenSaverAndDPMS(bool bPowerOffKeyPressed = false);
  
@@ -122,7 +122,7 @@ Signed-off-by: Daniel Golle <daniel@makrotopia.org>
    bool OnSettingChanged(const CSetting& setting);
    bool OnSettingAction(const CSetting& setting);
  
-@@ -74,6 +86,7 @@
+@@ -74,6 +86,7 @@ protected:
    void InhibitScreenSaver(bool inhibit);
    void ResetScreenSaverTimer();
    bool WakeUpScreenSaver(bool bPowerOffKeyPressed = false);
@@ -132,7 +132,7 @@ Signed-off-by: Daniel Golle <daniel@makrotopia.org>
    void InhibitIdleShutdown(bool inhibit);
 --- a/xbmc/input/InertialScrollingHandler.cpp
 +++ b/xbmc/input/InertialScrollingHandler.cpp
-@@ -89,7 +89,7 @@
+@@ -89,7 +89,7 @@ bool CInertialScrollingHandler::CheckFor
      auto& components = CServiceBroker::GetAppComponents();
      const auto appPower = components.GetComponent<CApplicationPowerHandling>();
      appPower->ResetScreenSaver();
@@ -143,7 +143,7 @@ Signed-off-by: Daniel Golle <daniel@makrotopia.org>
             !m_panPoints.empty()) // do we need to animate inertial scrolling?
 --- a/xbmc/input/InputManager.cpp
 +++ b/xbmc/input/InputManager.cpp
-@@ -135,7 +135,7 @@
+@@ -135,7 +135,7 @@ bool CInputManager::ProcessMouse(int win
    appPower->ResetSystemIdleTimer();
    appPower->ResetScreenSaver();
  
@@ -152,7 +152,7 @@ Signed-off-by: Daniel Golle <daniel@makrotopia.org>
      return true;
  
    // Retrieve the corresponding action
-@@ -192,7 +192,7 @@
+@@ -192,7 +192,7 @@ bool CInputManager::ProcessEventServer(i
      const auto appPower = components.GetComponent<CApplicationPowerHandling>();
      appPower->ResetSystemIdleTimer();
      appPower->ResetScreenSaver();
@@ -161,7 +161,7 @@ Signed-off-by: Daniel Golle <daniel@makrotopia.org>
    }
  
    // now handle any buttons or axis
-@@ -233,7 +233,7 @@
+@@ -233,7 +233,7 @@ bool CInputManager::ProcessEventServer(i
            appPower->ResetScreenSaver();
  
            // in case we wokeup the screensaver or screen - eat that action...
@@ -170,7 +170,7 @@ Signed-off-by: Daniel Golle <daniel@makrotopia.org>
              return true;
  
            m_Mouse.SetActive(false);
-@@ -630,7 +630,7 @@
+@@ -630,7 +630,7 @@ bool CInputManager::HandleKey(const CKey
    appPower->ResetScreenSaver();
  
    // allow some keys to be processed while the screensaver is active
@@ -181,7 +181,7 @@ Signed-off-by: Daniel Golle <daniel@makrotopia.org>
                 m_Keyboard.GetKeyName(key.GetButtonCode()));
 --- a/xbmc/input/joysticks/JoystickMonitor.cpp
 +++ b/xbmc/input/joysticks/JoystickMonitor.cpp
-@@ -105,7 +105,7 @@
+@@ -105,7 +105,7 @@ bool CJoystickMonitor::ResetTimers(void)
    const auto appPower = components.GetComponent<CApplicationPowerHandling>();
    appPower->ResetSystemIdleTimer();
    appPower->ResetScreenSaver();
@@ -192,7 +192,7 @@ Signed-off-by: Daniel Golle <daniel@makrotopia.org>
  }
 --- a/xbmc/interfaces/json-rpc/InputOperations.cpp
 +++ b/xbmc/interfaces/json-rpc/InputOperations.cpp
-@@ -33,7 +33,7 @@
+@@ -33,7 +33,7 @@ bool CInputOperations::handleScreenSaver
    auto& components = CServiceBroker::GetAppComponents();
    const auto appPower = components.GetComponent<CApplicationPowerHandling>();
    appPower->ResetScreenSaver();
@@ -203,7 +203,7 @@ Signed-off-by: Daniel Golle <daniel@makrotopia.org>
  JSONRPC_STATUS CInputOperations::SendAction(int actionID, bool wakeScreensaver /* = true */, bool waitResult /* = false */)
 --- a/xbmc/peripherals/devices/PeripheralCecAdapter.cpp
 +++ b/xbmc/peripherals/devices/PeripheralCecAdapter.cpp
-@@ -1333,7 +1333,7 @@
+@@ -1333,7 +1333,7 @@ void CPeripheralCecAdapter::CecSourceAct
    {
      auto& components = CServiceBroker::GetAppComponents();
      const auto appPower = components.GetComponent<CApplicationPowerHandling>();
@@ -225,7 +225,7 @@ Signed-off-by: Daniel Golle <daniel@makrotopia.org>
    }
 --- a/xbmc/windowing/windows/WinEventsWin32.cpp
 +++ b/xbmc/windowing/windows/WinEventsWin32.cpp
-@@ -462,7 +462,7 @@
+@@ -462,7 +462,7 @@ LRESULT CALLBACK CWinEventsWin32::WndPro
  
        // If we were currently in the screen saver wake up and don't process the
        // appcommand
