@@ -7,7 +7,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=kodi-standby
 PKG_VERSION:=1
-PKG_RELEASE:=3
+PKG_RELEASE:=4
 
 PKG_MAINTAINER:=Daniel Golle <daniel@makrotopia.org>
 PKG_LICENSE:=GPL-2.0-only
@@ -41,7 +41,6 @@ endef
 
 define Package/kodi-standby/conffiles
 /etc/kodi-standby.conf
-/etc/kodi/userdata/keymaps/kodi-standby.xml
 endef
 
 define Build/Prepare
@@ -61,8 +60,8 @@ define Package/kodi-standby/install
 	$(INSTALL_CONF) ./files/kodi-standby.conf $(1)/etc/kodi-standby.conf
 	$(INSTALL_DIR) $(1)/etc/kodi-standby.d
 	$(INSTALL_BIN) ./files/usb-amp.hook $(1)/etc/kodi-standby.d/10-usb-amp
-	$(INSTALL_DIR) $(1)/etc/kodi/userdata/keymaps
-	$(INSTALL_CONF) ./files/kodi-standby.xml $(1)/etc/kodi/userdata/keymaps/kodi-standby.xml
+	$(INSTALL_DIR) $(1)/usr/share/kodi/system/keymaps
+	$(INSTALL_DATA) ./files/kodi-standby.xml $(1)/usr/share/kodi/system/keymaps/kodi-standby.xml
 endef
 
 $(eval $(call BuildPackage,kodi-standby))
