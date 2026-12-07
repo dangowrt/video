@@ -288,7 +288,7 @@ Signed-off-by: Daniel Golle <daniel@makrotopia.org>
    if (!m_manager->RequestView(m_profile, *this) || !AwaitFilterLists())
    {
      playLock.lock();
-@@ -1043,6 +1077,28 @@ bool CWebPlayer::ConfigureRenderer(const
+@@ -1045,6 +1079,28 @@ bool CWebPlayer::ConfigureRenderer(const
    return true;
  }
  

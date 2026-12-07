@@ -126,7 +126,7 @@ Signed-off-by: Daniel Golle <daniel@makrotopia.org>
  xbmc/cores/WebPlayer/WebClientManager.h       |  276 ++++
  xbmc/cores/WebPlayer/WebLayerBridge.cpp       |  273 ++++
  xbmc/cores/WebPlayer/WebLayerBridge.h         |   97 ++
- xbmc/cores/WebPlayer/WebPlayer.cpp            | 1058 ++++++++++++++++
+ xbmc/cores/WebPlayer/WebPlayer.cpp            | 1060 ++++++++++++++++
  xbmc/cores/WebPlayer/WebPlayer.h              |  198 +++
  xbmc/cores/WebPlayer/WebPlayerDefs.h          |   31 +
  xbmc/cores/WebPlayer/WebVideoBuffer.cpp       |  112 ++
@@ -158,7 +158,7 @@ Signed-off-by: Daniel Golle <daniel@makrotopia.org>
  xbmc/utils/ExecString.cpp                     |    2 +
  xbmc/utils/Screenshot.cpp                     |    6 +-
  xbmc/windows/GUIMediaWindow.cpp               |    9 +
- 71 files changed, 6716 insertions(+), 60 deletions(-)
+ 71 files changed, 6718 insertions(+), 60 deletions(-)
  create mode 100644 addons/kodi.webapp/addon.xml
  create mode 100644 addons/skin.estuary/xml/DialogWebKeyboard.xml
  create mode 100644 addons/skin.estuary/xml/DialogWebOSD.xml
@@ -4735,7 +4735,7 @@ Signed-off-by: Daniel Golle <daniel@makrotopia.org>
 +} // namespace KODI
 --- /dev/null
 +++ b/xbmc/cores/WebPlayer/WebPlayer.cpp
-@@ -0,0 +1,1058 @@
+@@ -0,0 +1,1060 @@
 +/*
 + *  Copyright (C) 2026 Team Kodi
 + *  This file is part of Kodi - https://kodi.tv
@@ -5616,7 +5616,9 @@ Signed-off-by: Daniel Golle <daniel@makrotopia.org>
 +CWebVideoBuffer* CWebPlayer::PageBuffer(std::shared_ptr<CWaylandBuffer> buffer)
 +{
 +  VideoPicture picture;
-+  return PagePicture(std::move(buffer), picture);
++  CWebVideoBuffer* page = PagePicture(std::move(buffer), picture);
++  page->Acquire();
++  return page;
 +}
 +
 +void CWebPlayer::ShowPage(std::shared_ptr<CWaylandBuffer> buffer)

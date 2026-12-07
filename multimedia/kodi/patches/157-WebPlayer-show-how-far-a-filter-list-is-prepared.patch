@@ -291,7 +291,7 @@ Signed-off-by: Daniel Golle <daniel@makrotopia.org>
  // inputstreamhelper's Widevine check, run to its end
  class CCdmCheck : public IRunnable
  {
-@@ -1128,7 +1143,20 @@ bool CWebPlayer::AwaitFilterLists()
+@@ -1130,7 +1145,20 @@ bool CWebPlayer::AwaitFilterLists()
        dialog->SetCanCancel(true);
        dialog->Open();
      }

@@ -1003,7 +1003,7 @@ Signed-off-by: Daniel Golle <daniel@makrotopia.org>
    {
      playLock.lock();
      m_opening = false;
-@@ -1008,12 +1043,62 @@ bool CWebPlayer::ConfigureRenderer(const
+@@ -1010,12 +1045,62 @@ bool CWebPlayer::ConfigureRenderer(const
    return true;
  }
  
