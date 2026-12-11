@@ -1,8 +1,8 @@
-From 69299a97ea74cd1e8d4909514a3e4a4cfbf04dbb Mon Sep 17 00:00:00 2001
+From c33ae1c5adba4735b4e11883ce4d8ddd7609372e Mon Sep 17 00:00:00 2001
 From: Daniel Golle <daniel@makrotopia.org>
 Date: Mon, 30 Nov 2026 20:28:53 +0000
-Subject: [PATCH] [WPE] Remote control OK and Select keys are Unidentified
- https://bugs.webkit.org/show_bug.cgi?id=NNNNNN
+Subject: [PATCH] [WPE] Remote control OK and Select keys are Unidentified Need
+ the bug URL (OOPS!).
 
 Reviewed by NOBODY (OOPS!).
 
