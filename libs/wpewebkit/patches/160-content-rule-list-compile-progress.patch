@@ -1,4 +1,4 @@
-From f5b2e6be0ca6ea1b42e0cb0881e27a3135ca35d8 Mon Sep 17 00:00:00 2001
+From 8fa91451b7fad82d03a10f8bfff021ff6c5370d6 Mon Sep 17 00:00:00 2001
 From: Daniel Golle <daniel@makrotopia.org>
 Date: Tue, 1 Dec 2026 12:31:36 +0000
 Subject: [PATCH] [GLib] Report the progress of content filter compilation
@@ -56,8 +56,6 @@ Test: WebKitUserContentFilterStore/compile-progress
 (compileProgressSaveCallback):
 (testCompileProgress):
 (beforeAll):
-
-Signed-off-by: Daniel Golle <daniel@makrotopia.org>
 ---
  .../contentextensions/CombinedURLFilters.cpp  | 33 +++++++---
  .../contentextensions/CombinedURLFilters.h    |  3 +-

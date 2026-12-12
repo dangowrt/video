@@ -1,10 +1,8 @@
-From 021bef2368158058178366ac07ce11b74c1defc5 Mon Sep 17 00:00:00 2001
+From d2f094b17131c764bdc5332990202307aa6dc914 Mon Sep 17 00:00:00 2001
 From: Daniel Golle <daniel@makrotopia.org>
 Date: Sun, 6 Dec 2026 01:40:33 +0000
 Subject: [PATCH] [WPE] Wayland text-input-v3 state is lost when the on-screen
- keyboard is requested
-
-Need the bug URL (OOPS!).
+ keyboard is requested Need the bug URL (OOPS!).
 
 Reviewed by NOBODY (OOPS!).
 
@@ -21,8 +19,6 @@ No new tests: the API tests cannot run a Wayland compositor with text input.
 
 * Source/WebKit/WPEPlatform/wpe/wayland/WPEInputMethodContextWaylandV3.cpp:
 (textInputV3Enable):
-
-Signed-off-by: Daniel Golle <daniel@makrotopia.org>
 ---
  .../wpe/wayland/WPEInputMethodContextWaylandV3.cpp           | 5 +++--
  1 file changed, 3 insertions(+), 2 deletions(-)

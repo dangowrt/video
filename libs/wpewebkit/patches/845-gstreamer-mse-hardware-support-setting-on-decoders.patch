@@ -1,4 +1,4 @@
-From f7ca00b47dfff3c19180591e3d7a8a6e9d71c47a Mon Sep 17 00:00:00 2001
+From d72519871d3c4c8859ea9606a84d639246cc17d1 Mon Sep 17 00:00:00 2001
 From: Daniel Golle <daniel@makrotopia.org>
 Date: Wed, 11 Nov 2026 09:53:40 +0200
 Subject: [PATCH] [GStreamer][MSE] Hold video decoding to the hardware-support
@@ -14,8 +14,6 @@ fails a stream whose codec the setting reserves for hardware when a
 software decoder receives it in the clear, with the codec matched by
 its RFC 6381 and its WebM name. Encrypted input goes to a decoder
 inside a CDM and stays allowed. Progressive playback is unchanged.
-
-Signed-off-by: Daniel Golle <daniel@makrotopia.org>
 ---
  .../graphics/gstreamer/GStreamerCommon.cpp    | 20 +++++++
  .../graphics/gstreamer/GStreamerCommon.h      |  1 +

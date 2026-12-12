@@ -1,4 +1,4 @@
-From 5ac43b21dd4fa426ac3ba4cea30d1f8ff123e3b9 Mon Sep 17 00:00:00 2001
+From 8d308f43bda15c104e1b89ad71dc201a745a1996 Mon Sep 17 00:00:00 2001
 From: Daniel Golle <daniel@makrotopia.org>
 Date: Tue, 1 Dec 2026 10:00:00 +0200
 Subject: [PATCH] [GStreamer] Let a hole-punch quirk leave video its sink
@@ -16,8 +16,6 @@ sink in place of the hole-punch sink once the hole-punch sink takes
 none of the formats a decoder queries the sink caps with, or not the
 dma-buf caps the decoder sends, so the decoder negotiates its output
 with the GL sink.
-
-Signed-off-by: Daniel Golle <daniel@makrotopia.org>
 ---
  .../gstreamer/MediaPlayerPrivateGStreamer.cpp | 52 ++++++++++++++-----
  .../gstreamer/MediaPlayerPrivateGStreamer.h   |  3 +-
