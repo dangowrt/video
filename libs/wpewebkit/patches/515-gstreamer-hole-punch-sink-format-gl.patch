@@ -1,19 +1,21 @@
-From 708fd5d23fed57034e0e7fcce6781f5f2e302bfb Mon Sep 17 00:00:00 2001
+From 5ac43b21dd4fa426ac3ba4cea30d1f8ff123e3b9 Mon Sep 17 00:00:00 2001
 From: Daniel Golle <daniel@makrotopia.org>
 Date: Tue, 1 Dec 2026 10:00:00 +0200
 Subject: [PATCH] [GStreamer] Let a hole-punch quirk leave video its sink
  cannot take to GL
 
-A hole-punch sink takes only the formats the display planes scan out. A
-hardware decoder whose dma-bufs none of the planes takes, such as the
+A hole-punch sink takes only the formats the display planes scan out.
+A hardware decoder whose dma-bufs none of the planes takes, such as the
 NV12 of the Allwinner H618's Cedrus decoder with DE33 planes that scan
-out RGB only, then fails to negotiate, and the media element reports a
-decode error. When the quirk leaves software-decoded video to GL, the
-player now also puts the GL sink in place of the hole-punch sink once
-the hole-punch sink takes none of the formats a decoder queries the
-sink caps with, or not the dma-buf caps the decoder sends. A decoder
-queries before it chooses its output, so its output is then negotiated
-with the GL sink, while video in formats the planes take stays on them.
+out RGB only, reaches the GL sink only by sending system-memory caps.
+Legacy playbin adds the decoder's own system-memory formats to the
+answer of the sink, the decoder prefers its tiled NV12_32L32 among them,
+the GL sink does not take that format, and negotiation fails. When the
+quirk leaves software-decoded video to GL, the player now puts the GL
+sink in place of the hole-punch sink once the hole-punch sink takes
+none of the formats a decoder queries the sink caps with, or not the
+dma-buf caps the decoder sends, so the decoder negotiates its output
+with the GL sink.
 
 Signed-off-by: Daniel Golle <daniel@makrotopia.org>
 ---
