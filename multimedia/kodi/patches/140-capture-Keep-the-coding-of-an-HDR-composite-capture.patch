@@ -1,0 +1,175 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Daniel Golle <daniel@makrotopia.org>
+Date: Tue, 1 Dec 2026 20:12:13 +0000
+Subject: [PATCH] [capture] Keep the coding of an HDR composite capture
+
+A composite capture tonemaps HDR layers to SDR and copies the GUI
+verbatim. That fits an SDR output, but with HDR passthrough the GUI
+capture is coded like the output (PQ or HLG), so SDR video would end up
+under a PQ-coded GUI. The display blends its planes as coded, so with
+an HDR output blend the layers as coded as well, keep the output's
+colour tags and carry the layers' HDR metadata for the consumer's
+tonemap.
+
+Signed-off-by: Daniel Golle <daniel@makrotopia.org>
+---
+ xbmc/rendering/capture/CaptureComposite.cpp   | 50 +++++++++++++++----
+ xbmc/rendering/capture/CaptureComposite.h     |  4 +-
+ .../capture/test/TestCaptureComposite.cpp     | 38 ++++++++++++++
+ 3 files changed, 81 insertions(+), 11 deletions(-)
+
+--- a/xbmc/rendering/capture/CaptureComposite.cpp
++++ b/xbmc/rendering/capture/CaptureComposite.cpp
+@@ -44,14 +44,23 @@ void BlendOver(uint8_t* dst, const uint8
+         std::min(255U, src[channel] + (dst[channel] * (255U - src[3]) + 127U) / 255U));
+ }
+ 
++bool IsHDR(const ImageColorMetadata& color)
++{
++  return color.transfer == AVCOL_TRC_SMPTE2084 || color.transfer == AVCOL_TRC_ARIB_STD_B67;
++}
++
+ void BlendLayer(uint8_t* canvas,
+                 unsigned int canvasWidth,
+                 unsigned int canvasHeight,
+-                const CaptureLayer& layer)
++                const CaptureLayer& layer,
++                bool coded)
+ {
+   const CaptureResult& capture = layer.capture;
+   std::vector<uint8_t> pixels(static_cast<size_t>(capture.width) * capture.height * 4);
+-  if (!CaptureToBGRA(capture, capture.width, capture.height, pixels.data()))
++  const bool converted =
++      coded ? CaptureCopyBGRA8(capture, capture.width, capture.height, pixels.data())
++            : CaptureToBGRA(capture, capture.width, capture.height, pixels.data());
++  if (!converted)
+     return;
+ 
+   const int x0 = std::max(layer.x, 0);
+@@ -77,9 +86,10 @@ void BlendLayer(uint8_t* canvas,
+ class CCompositeCapturePixels : public ICapturePixels
+ {
+ public:
+-  CCompositeCapturePixels(CaptureResult gui, std::vector<CaptureLayer> layers)
++  CCompositeCapturePixels(CaptureResult gui, std::vector<CaptureLayer> layers, bool coded)
+     : m_gui(std::move(gui)),
+-      m_layers(std::move(layers))
++      m_layers(std::move(layers)),
++      m_coded(coded)
+   {
+   }
+ 
+@@ -98,7 +108,7 @@ public:
+                      for (size_t i = 3; i < size; i += 4)
+                        canvas[i] = 255;
+                      for (const auto& layer : m_layers)
+-                       BlendLayer(canvas.get(), m_gui.width, m_gui.height, layer);
++                       BlendLayer(canvas.get(), m_gui.width, m_gui.height, layer, m_coded);
+                      for (size_t i = 0; i < size; i += 4)
+                        BlendOver(canvas.get() + i, gui.data() + i);
+ 
+@@ -110,6 +120,7 @@ public:
+ private:
+   CaptureResult m_gui;
+   std::vector<CaptureLayer> m_layers;
++  bool m_coded;
+   std::once_flag m_once;
+   std::unique_ptr<uint8_t[]> m_pixels;
+ };
+@@ -135,15 +146,34 @@ bool CaptureComposite(CaptureResult& res
+       result.width > std::numeric_limits<int>::max() / 4)
+     return false;
+ 
+-  result.pixels = std::make_shared<CCompositeCapturePixels>(result, std::move(layers));
+-  result.stride = static_cast<int>(result.width * 4);
+-  result.format = AV_PIX_FMT_BGRA;
+-  result.color = {AVCOL_PRI_BT709, AVCOL_TRC_BT709, AVCOL_RANGE_JPEG};
+-  result.content = CaptureContent::COMPOSITE;
++  // an HDR output scans the planes out in its own coding, blended as coded
++  const bool coded = IsHDR(result.color);
+   result.hasDisplayMetadata = false;
+   result.displayMetadata = {};
+   result.hasLightMetadata = false;
+   result.lightMetadata = {};
++  for (const auto& layer : layers)
++  {
++    if (!coded || !IsHDR(layer.capture.color))
++      continue;
++    if (!result.hasDisplayMetadata && layer.capture.hasDisplayMetadata)
++    {
++      result.hasDisplayMetadata = true;
++      result.displayMetadata = layer.capture.displayMetadata;
++    }
++    if (!result.hasLightMetadata && layer.capture.hasLightMetadata)
++    {
++      result.hasLightMetadata = true;
++      result.lightMetadata = layer.capture.lightMetadata;
++    }
++  }
++
++  result.pixels = std::make_shared<CCompositeCapturePixels>(result, std::move(layers), coded);
++  result.stride = static_cast<int>(result.width * 4);
++  result.format = AV_PIX_FMT_BGRA;
++  if (!coded)
++    result.color = {AVCOL_PRI_BT709, AVCOL_TRC_BT709, AVCOL_RANGE_JPEG};
++  result.content = CaptureContent::COMPOSITE;
+   return true;
+ }
+ 
+--- a/xbmc/rendering/capture/CaptureComposite.h
++++ b/xbmc/rendering/capture/CaptureComposite.h
+@@ -40,7 +40,9 @@ CRectGen<int> CaptureScaleRect(const Cap
+ //! \brief Turn a framebuffer capture into the picture on screen: blend the
+ //! layers, bottom first, over black and the premultiplied GUI over them. The
+ //! blend runs on the consumer thread at the first read of the pixels, and the
+-//! result becomes 8-bit BGRA tagged SDR BT.709 with HDR layers tonemapped.
++//! result becomes 8-bit BGRA. An SDR capture comes out tagged SDR BT.709 with
++//! HDR layers tonemapped; an HDR capture keeps its coding, the layers are
++//! blended as coded, and the HDR metadata of its layers is carried over.
+ //! \return false when the framebuffer capture cannot take the composite
+ bool CaptureComposite(CaptureResult& result, std::vector<CaptureLayer> layers);
+ 
+--- a/xbmc/rendering/capture/test/TestCaptureComposite.cpp
++++ b/xbmc/rendering/capture/test/TestCaptureComposite.cpp
+@@ -112,3 +112,41 @@ TEST(TestCaptureComposite, ScaleRectToCa
+   EXPECT_EQ(area.x2, 965);
+   EXPECT_EQ(area.y2, 490);
+ }
++
++TEST(TestCaptureComposite, HDROutputBlendsAsCoded)
++{
++  CaptureResult result = MakeFilled(2, 1, {0, 0, 0, 0});
++  result.color = {AVCOL_PRI_BT2020, AVCOL_TRC_SMPTE2084, AVCOL_RANGE_JPEG};
++  CaptureResult video = MakeFilled(1, 1, {100, 150, 200, 255});
++  video.color = {AVCOL_PRI_BT2020, AVCOL_TRC_SMPTE2084, AVCOL_RANGE_JPEG};
++  video.hasLightMetadata = true;
++  video.lightMetadata.MaxCLL = 1000;
++  ASSERT_TRUE(CaptureComposite(result, {{std::move(video), 0, 0}}));
++
++  EXPECT_EQ(result.color.transfer, AVCOL_TRC_SMPTE2084);
++  EXPECT_EQ(result.color.primaries, AVCOL_PRI_BT2020);
++  EXPECT_TRUE(result.hasLightMetadata);
++  EXPECT_EQ(result.lightMetadata.MaxCLL, 1000U);
++  EXPECT_FALSE(result.hasDisplayMetadata);
++  EXPECT_EQ(At(result, 0, 0), (Pixel{100, 150, 200, 255}));
++  EXPECT_EQ(At(result, 1, 0), (Pixel{0, 0, 0, 255}));
++}
++
++TEST(TestCaptureComposite, SDROutputIsTaggedSDR)
++{
++  CaptureResult result = MakeFilled(1, 1, {0, 0, 0, 0});
++  CaptureResult video = MakeFilled(1, 1, {100, 150, 200, 255});
++  video.color = {AVCOL_PRI_BT2020, AVCOL_TRC_SMPTE2084, AVCOL_RANGE_JPEG};
++  video.hasLightMetadata = true;
++  ASSERT_TRUE(CaptureComposite(result, {{std::move(video), 0, 0}}));
++
++  EXPECT_EQ(result.color.transfer, AVCOL_TRC_BT709);
++  EXPECT_EQ(result.color.primaries, AVCOL_PRI_BT709);
++  EXPECT_FALSE(result.hasLightMetadata);
++}
++
++TEST(TestCaptureComposite, RejectsEmptyCapture)
++{
++  CaptureResult result;
++  EXPECT_FALSE(CaptureComposite(result, {}));
++}

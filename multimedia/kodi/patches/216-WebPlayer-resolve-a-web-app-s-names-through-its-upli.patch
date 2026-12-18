@@ -1,0 +1,224 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Daniel Golle <daniel@makrotopia.org>
+Date: Thu, 5 Nov 2026 23:42:56 +0000
+Subject: [PATCH] WebPlayer: resolve a web app's names through its uplink
+
+A web app pinned to an uplink gets a view bound to that uplink, but the
+web client resolves its hostnames with the system resolver over the
+default route. The client now starts with uplinkdns preloaded and the
+uplinks of the installed web apps in its environment, so that its
+network process resolves each view's names through the uplink the
+view is bound to. A web app whose uplink does not resolve is not
+opened, and a notification names the missing uplink.
+
+Signed-off-by: Daniel Golle <daniel@makrotopia.org>
+---
+ .../resources/strings.po                      | 10 ++++--
+ xbmc/cores/WebPlayer/IWebHost.h               |  5 +--
+ xbmc/cores/WebPlayer/WebClientManager.cpp     | 36 ++++++++++++++++++-
+ .../WebPlayer/test/TestWebClientManager.cpp   |  2 +-
+ .../WebPlayer/wayland/WebHostWayland.cpp      | 21 ++++++++++-
+ xbmc/cores/WebPlayer/wayland/WebHostWayland.h |  2 +-
+ 6 files changed, 68 insertions(+), 8 deletions(-)
+
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -25997,7 +25997,7 @@ msgstr ""
+ #. Help text of the setting that picks the uplink of a web app
+ #: system/settings/webapp.xml
+ msgctxt "#40257"
+-msgid "Leave every connection of this app through a chosen uplink. Give an address, a subnet such as 192.168.5.0/24, or an interface name. An address or a subnet binds each connection to that local source address; an interface name also pins each connection to that interface, so it never leaves through another one, even when the routing or the address changes. A subnet or an interface name is resolved for every connection, so a new DHCP lease is picked up. A connection that cannot be bound fails rather than taking the default route. Empty means the system default route."
++msgid "Leave every connection of this app through a chosen uplink. Give an address, a subnet such as 192.168.5.0/24, or an interface name. An address or a subnet binds each connection to that local source address; an interface name also pins each connection to that interface, so it never leaves through another one, even when the routing or the address changes. A subnet or an interface name is resolved for every connection, so a new DHCP lease is picked up. A connection that cannot be bound fails rather than taking the default route, and the app does not open while nothing matches. Empty means the system default route."
+ msgstr ""
+ 
+ #. Notification text when the settings of a web app cannot be loaded
+@@ -26114,7 +26114,13 @@ msgctxt "#40276"
+ msgid "The web client cannot open this web app: {0:s}"
+ msgstr ""
+ 
+-#empty strings from id 40277 to 40399
++#empty strings from id 40277 to 40398
++
++#. Notification text when a web app's uplink has no local address
++#: xbmc/cores/WebPlayer/WebClientManager.cpp
++msgctxt "#40399"
++msgid "The uplink {0:s} is not available."
++msgstr ""
+ 
+ # Video versions
+ 
+--- a/xbmc/cores/WebPlayer/IWebHost.h
++++ b/xbmc/cores/WebPlayer/IWebHost.h
+@@ -240,9 +240,10 @@ public:
+ 
+   /*!
+    * \brief Start the engine; pages load a CDM from cdmDirectory unless it is
+-   * empty
++   * empty, and uplinks names the uplinks views may ask for, separated by
++   * spaces
+    */
+-  virtual void StartEngine(const std::string& cdmDirectory) = 0;
++  virtual void StartEngine(const std::string& cdmDirectory, const std::string& uplinks) = 0;
+   virtual void StopEngine() = 0;
+ 
+   /*!
+--- a/xbmc/cores/WebPlayer/WebClientManager.cpp
++++ b/xbmc/cores/WebPlayer/WebClientManager.cpp
+@@ -31,6 +31,7 @@
+ #include "guilib/GUIWindowManager.h"
+ #include "guilib/WindowIDs.h"
+ #include "jobs/JobManager.h"
++#include "network/UplinkAddress.h"
+ #include "resources/LocalizeStrings.h"
+ #include "resources/ResourcesComponent.h"
+ #include "settings/Settings.h"
+@@ -51,6 +52,7 @@
+ #include <typeinfo>
+ #include <utility>
+ 
++#include <sys/socket.h>
+ #include <unistd.h>
+ 
+ using namespace KODI::WEB;
+@@ -112,6 +114,23 @@ std::string CdmIn(const std::string& dir
+   return {};
+ }
+ 
++std::string Uplinks()
++{
++  std::string uplinks;
++#if defined(HAS_UPLINKDNS)
++  ADDON::VECADDONS addons;
++  CServiceBroker::GetAddonMgr().GetAddons(addons, ADDON::AddonType::WEBAPP);
++
++  for (const auto& addon : addons)
++  {
++    const std::string uplink = addon->GetSetting("uplinkaddress");
++    if (!uplink.empty())
++      uplinks += (uplinks.empty() ? "" : " ") + uplink;
++  }
++#endif
++  return uplinks;
++}
++
+ std::string WebAppName(const std::string& profile)
+ {
+   ADDON::AddonPtr addon;
+@@ -136,6 +155,16 @@ void NotifyViewLost(const std::string& p
+                                         localizeStrings.Get(40275));
+ }
+ 
++void NotifyUplinkMissing(const std::string& profile, const std::string& uplink)
++{
++  CLog::Log(LOGERROR, "CWebClientManager::{}: the uplink \"{}\" of {} does not resolve",
++            __FUNCTION__, uplink, profile);
++
++  const auto& localizeStrings = CServiceBroker::GetResourcesComponent().GetLocalizeStrings();
++  // "The uplink {0:s} is not available."
++  NotifyOpenError(profile, StringUtils::Format(localizeStrings.Get(40399), uplink));
++}
++
+ bool IsWebApp(const std::string& profile)
+ {
+   ADDON::AddonPtr addon;
+@@ -612,7 +641,7 @@ void CWebClientManager::Spawn()
+   m_state = State::STARTING;
+   const std::string cdm = CdmDirectory();
+   m_clientCdm = CdmIn(cdm);
+-  m_host->StartEngine(cdm);
++  m_host->StartEngine(cdm, Uplinks());
+ }
+ 
+ CWebClientManager::State CWebClientManager::GetState() const
+@@ -658,6 +687,11 @@ bool CWebClientManager::RequestView(cons
+   }
+ 
+   const std::string uplink = UplinkOf(profile);
++  if (!uplink.empty() && !KODI::NETWORK::ResolveUplink(uplink, AF_UNSPEC).IsValid())
++  {
++    NotifyUplinkMissing(profile, uplink);
++    return false;
++  }
+ 
+   lock.lock();
+   if (!m_host)
+--- a/xbmc/cores/WebPlayer/test/TestWebClientManager.cpp
++++ b/xbmc/cores/WebPlayer/test/TestWebClientManager.cpp
+@@ -50,7 +50,7 @@ public:
+     return capability == WebCapability::VIEW_FRAMES && showsFrames;
+   }
+   bool IsValidName(const std::string&) const override { return true; }
+-  void StartEngine(const std::string& cdm) override
++  void StartEngine(const std::string& cdm, const std::string&) override
+   {
+     ++startEngine;
+     startEngineCdm.push_back(cdm);
+--- a/xbmc/cores/WebPlayer/wayland/WebHostWayland.cpp
++++ b/xbmc/cores/WebPlayer/wayland/WebHostWayland.cpp
+@@ -54,6 +54,7 @@
+ 
+ #include <algorithm>
+ #include <cerrno>
++#include <cstdlib>
+ #include <cstring>
+ #include <functional>
+ #include <limits>
+@@ -67,6 +68,10 @@
+ #include <unistd.h>
+ #include <xf86drm.h>
+ 
++#if defined(HAS_UPLINKDNS)
++#include <uplinkdns.h>
++#endif
++
+ using namespace KODI::WEB;
+ using namespace KODI::WAYLANDHOST;
+ 
+@@ -191,6 +196,19 @@ std::string ScanoutDmaHeap(int drmFd, ui
+ }
+ #endif
+ 
++void AddUplinkEnvironment(std::map<std::string, std::string>& env, const std::string& uplinks)
++{
++#if defined(HAS_UPLINKDNS)
++  // the client's network process resolves each session's names through the uplink it binds to
++  std::string preload = UPLINKDNS_SONAME;
++  if (const char* inherited = std::getenv("LD_PRELOAD"); inherited && *inherited)
++    preload = std::string(inherited) + " " + preload;
++
++  env.emplace("LD_PRELOAD", preload);
++  env.emplace("UPLINKDNS_UPLINKS", uplinks);
++#endif
++}
++
+ uint32_t EvdevButton(KODI::MOUSE::BUTTON_ID button)
+ {
+   switch (button)
+@@ -346,7 +364,7 @@ void CWebHostWayland::UpdateVideo()
+ #endif
+ }
+ 
+-void CWebHostWayland::StartEngine(const std::string& cdmDirectory)
++void CWebHostWayland::StartEngine(const std::string& cdmDirectory, const std::string& uplinks)
+ {
+   const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
+   UpdateVideo();
+@@ -371,6 +389,7 @@ void CWebHostWayland::StartEngine(const
+   // pages decrypt with the CDM that inputstream.adaptive installed
+   if (!cdmDirectory.empty())
+     env.emplace("KODI_WEB_CDM_DIR", cdmDirectory);
++  AddUplinkEnvironment(env, uplinks);
+   m_host->SpawnClient({settings->GetString(CSettings::SETTING_WEB_CLIENTCOMMAND)}, std::move(env));
+ }
+ 
+--- a/xbmc/cores/WebPlayer/wayland/WebHostWayland.h
++++ b/xbmc/cores/WebPlayer/wayland/WebHostWayland.h
+@@ -42,7 +42,7 @@ public:
+   void Stop() override;
+   bool HasCapability(WebCapability capability) const override;
+   bool IsValidName(const std::string& name) const override;
+-  void StartEngine(const std::string& cdmDirectory) override;
++  void StartEngine(const std::string& cdmDirectory, const std::string& uplinks) override;
+   void StopEngine() override;
+   bool EngineOutdated() const override;
+   void WantView(const std::string& profile, const std::string& uplink) override;

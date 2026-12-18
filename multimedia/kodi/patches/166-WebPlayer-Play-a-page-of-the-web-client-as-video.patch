@@ -1,0 +1,1857 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Daniel Golle <daniel@makrotopia.org>
+Date: Tue, 3 Nov 2026 17:07:13 +0000
+Subject: [PATCH] [WebPlayer] Play a page of the web client as video
+
+Streaming services and broadcasters increasingly offer their catalogue
+only as a web app made for TV sets. CWebPlayer plays such pages.
+
+When a web page is played, CWebPlayer asks the web client for a view of
+the item's profile, loads the URL, and passes the frames the browser
+commits through Kodi's video renderers, so that Kodi's dialogs compose
+over the page in the fullscreen web window as over any other video. The
+player starts out paused and lists no media while the user browses; it
+announces pause and resume as the page's media stops and starts, and a
+stream change when the page gains or loses video or audio, so that the
+screensaver and display power rules treat a page as the video or music
+it plays. The view lives as long as the player: stopping the app, the
+page closing its window, another web app and any other playback end the
+player and close the view. A page keeps running while the user
+navigates Kodi's GUI. The web player plays web apps only, which ask for
+it by name.
+
+Signed-off-by: Daniel Golle <daniel@makrotopia.org>
+---
+ .../resources/strings.po                      |   7 +-
+ addons/skin.estuary/xml/WebFullScreen.xml     |   4 +
+ system/keymaps/keyboard.xml                   |   5 +
+ xbmc/application/Application.cpp              |  26 +-
+ xbmc/application/ApplicationPlay.cpp          |   7 +-
+ xbmc/application/ApplicationPlayer.cpp        |  11 +
+ xbmc/application/ApplicationPlayer.h          |   1 +
+ xbmc/application/ApplicationSkinHandling.cpp  |  10 +
+ xbmc/cores/WebPlayer/CMakeLists.txt           |  15 +-
+ .../WebPlayer/GUIWindowFullScreenWeb.cpp      | 161 ++++++
+ xbmc/cores/WebPlayer/GUIWindowFullScreenWeb.h |  47 ++
+ xbmc/cores/WebPlayer/WebPlayer.cpp            | 477 ++++++++++++++++++
+ xbmc/cores/WebPlayer/WebPlayer.h              | 138 +++++
+ xbmc/cores/WebPlayer/WebPlayerDefs.h          |  39 ++
+ xbmc/cores/WebPlayer/test/CMakeLists.txt      |   5 +
+ .../WebPlayer/test/TestWebClientManager.cpp   | 452 +++++++++++++++++
+ .../WebPlayer/test/TestWebPlayerDefs.cpp      |  62 +++
+ .../playercorefactory/PlayerCoreConfig.cpp    |   9 +
+ .../playercorefactory/PlayerCoreFactory.cpp   |  11 +
+ xbmc/guilib/GUIWindow.cpp                     |   2 +-
+ xbmc/guilib/GUIWindowManager.cpp              |  14 +-
+ xbmc/guilib/WindowIDs.dox                     |   1 +
+ xbmc/guilib/WindowIDs.h                       |   1 +
+ xbmc/input/InputManager.cpp                   |   3 +-
+ xbmc/input/WindowTranslator.cpp               |   1 +
+ 25 files changed, 1488 insertions(+), 21 deletions(-)
+ create mode 100644 addons/skin.estuary/xml/WebFullScreen.xml
+ create mode 100644 xbmc/cores/WebPlayer/GUIWindowFullScreenWeb.cpp
+ create mode 100644 xbmc/cores/WebPlayer/GUIWindowFullScreenWeb.h
+ create mode 100644 xbmc/cores/WebPlayer/WebPlayer.cpp
+ create mode 100644 xbmc/cores/WebPlayer/WebPlayer.h
+ create mode 100644 xbmc/cores/WebPlayer/WebPlayerDefs.h
+ create mode 100644 xbmc/cores/WebPlayer/test/CMakeLists.txt
+ create mode 100644 xbmc/cores/WebPlayer/test/TestWebClientManager.cpp
+ create mode 100644 xbmc/cores/WebPlayer/test/TestWebPlayerDefs.cpp
+
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -6363,7 +6363,12 @@ msgctxt "#12906"
+ msgid "Fullscreen game"
+ msgstr ""
+ 
+-#empty strings from id 12907 to 12998
++#: xbmc/guilib/WindowIDs.h
++msgctxt "#12907"
++msgid "Fullscreen web"
++msgstr ""
++
++#empty strings from id 12908 to 12998
+ 
+ #: xbmc/guilib/WindowIDs.h
+ msgctxt "#12999"
+--- /dev/null
++++ b/addons/skin.estuary/xml/WebFullScreen.xml
+@@ -0,0 +1,4 @@
++<?xml version="1.0" encoding="UTF-8"?>
++<window>
++	<controls />
++</window>
+--- a/system/keymaps/keyboard.xml
++++ b/system/keymaps/keyboard.xml
+@@ -479,6 +479,11 @@
+       <escape>OSD</escape>
+     </keyboard>
+   </FullscreenGame>
++  <FullscreenWeb>
++    <keyboard>
++      <home>ActivateWindow(Home)</home>
++    </keyboard>
++  </FullscreenWeb>
+   <GameOSD>
+     <keyboard>
+       <m>OSD</m>
+--- a/xbmc/application/Application.cpp
++++ b/xbmc/application/Application.cpp
+@@ -52,6 +52,7 @@
+ #include "application/ApplicationVolumeHandling.h"
+ #include "cores/AudioEngine/Engines/ActiveAE/ActiveAE.h"
+ #include "cores/FFmpeg.h"
++#include "cores/WebPlayer/WebPlayerDefs.h"
+ #include "cores/playercorefactory/PlayerCoreFactory.h"
+ #include "dialogs/GUIDialogBusy.h"
+ #include "dialogs/GUIDialogCache.h"
+@@ -1262,6 +1263,8 @@ bool CApplication::OnAction(const CActio
+     bNotifyPlayer = true;
+   else if (CServiceBroker::GetGUI()->GetWindowManager().GetActiveWindow() == WINDOW_FULLSCREEN_GAME)
+     bNotifyPlayer = true;
++  else if (CServiceBroker::GetGUI()->GetWindowManager().GetActiveWindow() == WINDOW_FULLSCREEN_WEB)
++    bNotifyPlayer = true;
+   else if (CServiceBroker::GetGUI()->GetWindowManager().GetActiveWindow() == WINDOW_VISUALISATION && bIsPlayingPVRChannel)
+     bNotifyPlayer = true;
+   else if (CServiceBroker::GetGUI()->GetWindowManager().GetActiveWindow() == WINDOW_DIALOG_VIDEO_OSD ||
+@@ -2034,7 +2037,8 @@ bool CApplication::PlayMedia(CFileItem&
+       return ProcessAndStartPlaylist(smartpl.GetName(), playlist, smartplPlaylistId);
+     }
+   }
+-  else if ((PLAYLIST::IsPlayList(item) && !item.IsGame()) || NETWORK::IsInternetStream(item))
++  else if (player != KODI::WEB::PLAYER_NAME &&
++           ((PLAYLIST::IsPlayList(item) && !item.IsGame()) || NETWORK::IsInternetStream(item)))
+   {
+     // Not owner. Dialog auto-deletes itself.
+     CGUIDialogCache* dlgCache = new CGUIDialogCache(
+@@ -2187,8 +2191,9 @@ void CApplication::PlaybackCleanup()
+ 
+   if (!appPlayer->IsPlayingVideo())
+   {
+-    if(CServiceBroker::GetGUI()->GetWindowManager().GetActiveWindow() == WINDOW_FULLSCREEN_VIDEO ||
+-       CServiceBroker::GetGUI()->GetWindowManager().GetActiveWindow() == WINDOW_FULLSCREEN_GAME)
++    if (CServiceBroker::GetGUI()->GetWindowManager().GetActiveWindow() == WINDOW_FULLSCREEN_VIDEO ||
++        CServiceBroker::GetGUI()->GetWindowManager().GetActiveWindow() == WINDOW_FULLSCREEN_GAME ||
++        CServiceBroker::GetGUI()->GetWindowManager().GetActiveWindow() == WINDOW_FULLSCREEN_WEB)
+     {
+       CServiceBroker::GetGUI()->GetWindowManager().PreviousWindow();
+     }
+@@ -2244,9 +2249,9 @@ bool CApplication::IsPlayingFullScreenVi
+ 
+ bool CApplication::IsFullScreen()
+ {
+-  return IsPlayingFullScreenVideo() ||
+-        (CServiceBroker::GetGUI()->GetWindowManager().GetActiveWindow() == WINDOW_VISUALISATION) ||
+-         CServiceBroker::GetGUI()->GetWindowManager().GetActiveWindow() == WINDOW_SLIDESHOW;
++  const int window = CServiceBroker::GetGUI()->GetWindowManager().GetActiveWindow();
++  return IsPlayingFullScreenVideo() || window == WINDOW_VISUALISATION ||
++         window == WINDOW_SLIDESHOW || window == WINDOW_FULLSCREEN_WEB;
+ }
+ 
+ void CApplication::StopPlaying()
+@@ -2268,10 +2273,9 @@ void CApplication::StopPlaying()
+       const int iWin = gui->GetWindowManager().GetActiveWindow();
+ 
+       // turn off visualisation window when stopping
+-      if ((iWin == WINDOW_VISUALISATION ||
+-           iWin == WINDOW_FULLSCREEN_VIDEO ||
+-           iWin == WINDOW_FULLSCREEN_GAME) &&
+-           !m_bStop)
++      if ((iWin == WINDOW_VISUALISATION || iWin == WINDOW_FULLSCREEN_VIDEO ||
++           iWin == WINDOW_FULLSCREEN_GAME || iWin == WINDOW_FULLSCREEN_WEB) &&
++          !m_bStop)
+         gui->GetWindowManager().PreviousWindow();
+ 
+       g_partyModeManager.Disable();
+@@ -2470,7 +2474,7 @@ void CApplication::ProcessSlow()
+   int currentWindow = CServiceBroker::GetGUI()->GetWindowManager().GetActiveWindow();
+   if (VIDEO::IsVideo(CurrentFileItem()) || CurrentFileItem().IsPicture() ||
+       currentWindow == WINDOW_FULLSCREEN_VIDEO || currentWindow == WINDOW_FULLSCREEN_GAME ||
+-      currentWindow == WINDOW_SLIDESHOW)
++      currentWindow == WINDOW_FULLSCREEN_WEB || currentWindow == WINDOW_SLIDESHOW)
+   {
+     CServiceBroker::GetJobManager()->PauseJobs();
+   }
+--- a/xbmc/application/ApplicationPlay.cpp
++++ b/xbmc/application/ApplicationPlay.cpp
+@@ -14,6 +14,7 @@
+ #include "ServiceBroker.h"
+ #include "Util.h"
+ #include "cores/AudioEngine/Interfaces/AE.h"
++#include "cores/WebPlayer/WebPlayerDefs.h"
+ #include "cores/playercorefactory/PlayerCoreFactory.h"
+ #include "filesystem/DirectoryFactory.h"
+ #include "filesystem/DiscDirectoryHelper.h"
+@@ -349,16 +350,16 @@ CApplicationPlay::GatherPlaybackDetailsR
+   }
+ 
+   // Ensure the MIME type has been retrieved for http:// and shout:// streams
+-  if (m_item.GetMimeType().empty())
++  if (m_item.GetMimeType().empty() && m_player != KODI::WEB::PLAYER_NAME)
+     m_item.FillInMimeType();
+ 
+   if (VIDEO::IsDiscStub(m_item))
+     return GatherPlaybackDetailsResult::RESULT_SUCCESS; // all done
+ 
+-  if (PLAYLIST::IsPlayList(m_item) && !m_item.IsGame())
++  if (m_player != KODI::WEB::PLAYER_NAME && PLAYLIST::IsPlayList(m_item) && !m_item.IsGame())
+     return GatherPlaybackDetailsResult::RESULT_ERROR; // non-game playlists not supported
+ 
+-  if (!ResolvePath())
++  if (m_player != KODI::WEB::PLAYER_NAME && !ResolvePath())
+     return GatherPlaybackDetailsResult::RESULT_ERROR;
+ 
+   if (!isStack)
+--- a/xbmc/application/ApplicationPlayer.cpp
++++ b/xbmc/application/ApplicationPlayer.cpp
+@@ -1048,6 +1048,17 @@ bool CApplicationPlayer::IsRemotePlaying
+   return false;
+ }
+ 
++bool CApplicationPlayer::IsWebPlaying() const
++{
++  const std::shared_ptr<const IPlayer> player = GetInternal();
++  if (player)
++  {
++    if (player->IsPlaying() && player->m_type == "web")
++      return true;
++  }
++  return false;
++}
++
+ std::string CApplicationPlayer::GetName() const
+ {
+   const std::shared_ptr<const IPlayer> player = GetInternal();
+--- a/xbmc/application/ApplicationPlayer.h
++++ b/xbmc/application/ApplicationPlayer.h
+@@ -70,6 +70,7 @@ public:
+   bool Supports(ERENDERFEATURE feature) const;
+   bool IsExternalPlaying() const;
+   bool IsRemotePlaying() const;
++  bool IsWebPlaying() const;
+ 
+   /*!
+    * \brief Get the name of the player in use
+--- a/xbmc/application/ApplicationSkinHandling.cpp
++++ b/xbmc/application/ApplicationSkinHandling.cpp
+@@ -82,6 +82,7 @@ bool CApplicationSkinHandling::LoadSkin(
+     NONE,
+     VIDEO,
+     GAME,
++    WEB,
+   } previousRenderingState = RENDERING_STATE::NONE;
+ 
+   auto& components = CServiceBroker::GetAppComponents();
+@@ -103,6 +104,12 @@ bool CApplicationSkinHandling::LoadSkin(
+       CServiceBroker::GetGUI()->GetWindowManager().ActivateWindow(WINDOW_HOME);
+       previousRenderingState = RENDERING_STATE::GAME;
+     }
++    else if (CServiceBroker::GetGUI()->GetWindowManager().GetActiveWindow() ==
++             WINDOW_FULLSCREEN_WEB)
++    {
++      CServiceBroker::GetGUI()->GetWindowManager().ActivateWindow(WINDOW_HOME);
++      previousRenderingState = RENDERING_STATE::WEB;
++    }
+   }
+ 
+   std::unique_lock lock(CServiceBroker::GetWinSystem()->GetGfxContext());
+@@ -228,6 +235,9 @@ bool CApplicationSkinHandling::LoadSkin(
+       case RENDERING_STATE::GAME:
+         CServiceBroker::GetGUI()->GetWindowManager().ActivateWindow(WINDOW_FULLSCREEN_GAME);
+         break;
++      case RENDERING_STATE::WEB:
++        CServiceBroker::GetGUI()->GetWindowManager().ActivateWindow(WINDOW_FULLSCREEN_WEB);
++        break;
+       default:
+         break;
+     }
+--- a/xbmc/cores/WebPlayer/CMakeLists.txt
++++ b/xbmc/cores/WebPlayer/CMakeLists.txt
+@@ -1,9 +1,18 @@
+ if(TARGET ${APP_NAME_LC}::WaylandServer)
+-  set(SOURCES WebClientManager.cpp)
++  set(SOURCES GUIWindowFullScreenWeb.cpp
++              WebClientManager.cpp
++              WebPlayer.cpp)
+ 
+-  set(HEADERS IWebHost.h
++  set(HEADERS GUIWindowFullScreenWeb.h
++              IWebHost.h
+               WebApp.h
+-              WebClientManager.h)
++              WebClientManager.h
++              WebPlayer.h
++              WebPlayerDefs.h)
+ 
+   core_add_library(webplayer)
++
++  if(ENABLE_TESTING)
++    add_subdirectory(test)
++  endif()
+ endif()
+--- /dev/null
++++ b/xbmc/cores/WebPlayer/GUIWindowFullScreenWeb.cpp
+@@ -0,0 +1,161 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "GUIWindowFullScreenWeb.h"
++
++#include "ServiceBroker.h"
++#include "application/ApplicationComponents.h"
++#include "application/ApplicationPlayer.h"
++#include "guilib/GUIComponent.h"
++#include "guilib/GUIWindowManager.h"
++#include "guilib/WindowIDs.h"
++#include "input/actions/Action.h"
++#include "input/actions/ActionIDs.h"
++#include "settings/AdvancedSettings.h"
++#include "settings/SettingsComponent.h"
++#include "windowing/GraphicContext.h"
++#include "windowing/WinSystem.h"
++
++using namespace KODI::WEB;
++
++CGUIWindowFullScreenWeb::CGUIWindowFullScreenWeb()
++  : CGUIWindow(WINDOW_FULLSCREEN_WEB, "WebFullScreen.xml")
++{
++  m_controlStats = new GUICONTROLSTATS;
++  m_loadType = KEEP_IN_MEMORY;
++}
++
++CGUIWindowFullScreenWeb::~CGUIWindowFullScreenWeb()
++{
++  delete m_controlStats;
++}
++
++void CGUIWindowFullScreenWeb::Process(unsigned int currentTime, CDirtyRegionList& dirtyregion)
++{
++  const auto& components = CServiceBroker::GetAppComponents();
++  const auto appPlayer = components.GetComponent<CApplicationPlayer>();
++  // the page is drawn by the render pass unless it has a plane of its own
++  if (!appPlayer->IsRenderingVideoLayer())
++    MarkDirtyRegion();
++
++  m_controlStats->Reset();
++
++  CGUIWindow::Process(currentTime, dirtyregion);
++
++  CGraphicContext& gfx = CServiceBroker::GetWinSystem()->GetGfxContext();
++  m_renderRegion.SetRect(0, 0, static_cast<float>(gfx.GetWidth()),
++                         static_cast<float>(gfx.GetHeight()));
++}
++
++void CGUIWindowFullScreenWeb::Render()
++{
++  CGraphicContext& gfx = CServiceBroker::GetWinSystem()->GetGfxContext();
++  if (gfx.GetRenderOrder() != RENDER_ORDER_FRONT_TO_BACK)
++  {
++    gfx.SetRenderingResolution(gfx.GetVideoResolution(), false);
++    auto& components = CServiceBroker::GetAppComponents();
++    const auto appPlayer = components.GetComponent<CApplicationPlayer>();
++    const bool clear =
++        CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_guiGeometryClear;
++    appPlayer->Render(clear, 255);
++    gfx.SetRenderingResolution(m_coordsRes, m_needsScaling);
++  }
++  CGUIWindow::Render();
++}
++
++void CGUIWindowFullScreenWeb::RenderEx()
++{
++  CGUIWindow::RenderEx();
++  CGraphicContext& gfx = CServiceBroker::GetWinSystem()->GetGfxContext();
++  gfx.SetRenderingResolution(gfx.GetVideoResolution(), false);
++  auto& components = CServiceBroker::GetAppComponents();
++  const auto appPlayer = components.GetComponent<CApplicationPlayer>();
++  appPlayer->Render(false, 255, false);
++  gfx.SetRenderingResolution(m_coordsRes, m_needsScaling);
++}
++
++bool CGUIWindowFullScreenWeb::OnAction(const CAction& action)
++{
++  switch (action.GetID())
++  {
++    case ACTION_SHOW_GUI:
++      CServiceBroker::GetGUI()->GetWindowManager().PreviousWindow();
++      return true;
++    default:
++      break;
++  }
++
++  return CGUIWindow::OnAction(action);
++}
++
++bool CGUIWindowFullScreenWeb::OnMessage(CGUIMessage& message)
++{
++  switch (message.GetMessage())
++  {
++    case GUI_MSG_WINDOW_INIT:
++    {
++      const auto& components = CServiceBroker::GetAppComponents();
++      const auto appPlayer = components.GetComponent<CApplicationPlayer>();
++      if (!appPlayer->IsWebPlaying())
++      {
++        CServiceBroker::GetGUI()->GetWindowManager().PreviousWindow();
++        return true;
++      }
++      break;
++    }
++    case GUI_MSG_SETFOCUS:
++    case GUI_MSG_LOSTFOCUS:
++    {
++      if (message.GetSenderId() != WINDOW_FULLSCREEN_WEB)
++        return true;
++      break;
++    }
++    default:
++      break;
++  }
++
++  return CGUIWindow::OnMessage(message);
++}
++
++void CGUIWindowFullScreenWeb::ClearBackground()
++{
++  const auto& components = CServiceBroker::GetAppComponents();
++  const auto appPlayer = components.GetComponent<CApplicationPlayer>();
++  CGraphicContext& gfx = CServiceBroker::GetWinSystem()->GetGfxContext();
++  if (appPlayer->IsRenderingVideoLayer())
++    gfx.Clear(0);
++  else if (!CServiceBroker::GetSettingsComponent()->GetAdvancedSettings()->m_guiGeometryClear)
++    gfx.Clear(0xff000000);
++  else
++    gfx.Clear();
++}
++
++bool CGUIWindowFullScreenWeb::HasVisibleControls()
++{
++  return m_controlStats->nCountVisible > 0;
++}
++
++void CGUIWindowFullScreenWeb::OnWindowLoaded()
++{
++  CGUIWindow::OnWindowLoaded();
++  // the page covers the screen, nothing behind it needs clearing
++  m_clearBackground = 0;
++}
++
++void CGUIWindowFullScreenWeb::OnInitWindow()
++{
++  CServiceBroker::GetWinSystem()->GetGfxContext().SetFullScreenVideo(true);
++  CGUIWindow::OnInitWindow();
++}
++
++void CGUIWindowFullScreenWeb::OnDeinitWindow(int nextWindowID)
++{
++  CServiceBroker::GetGUI()->GetWindowManager().CloseInternalModalDialogs(true);
++  CGUIWindow::OnDeinitWindow(nextWindowID);
++  CServiceBroker::GetWinSystem()->GetGfxContext().SetFullScreenVideo(false);
++}
+--- /dev/null
++++ b/xbmc/cores/WebPlayer/GUIWindowFullScreenWeb.h
+@@ -0,0 +1,47 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "guilib/GUIWindow.h"
++
++namespace KODI
++{
++namespace WEB
++{
++
++/*!
++ * \brief The window shown while the web player is active: the page fills
++ * the screen through the render manager and Kodi's dialogs sit on top.
++ */
++class CGUIWindowFullScreenWeb : public CGUIWindow
++{
++public:
++  CGUIWindowFullScreenWeb();
++  ~CGUIWindowFullScreenWeb() override;
++
++  // implementation of CGUIControl via CGUIWindow
++  void Process(unsigned int currentTime, CDirtyRegionList& dirtyregion) override;
++  void Render() override;
++  void RenderEx() override;
++  bool OnAction(const CAction& action) override;
++  bool OnMessage(CGUIMessage& message) override;
++
++  // implementation of CGUIWindow
++  void ClearBackground() override;
++  bool HasVisibleControls() override;
++  void OnWindowLoaded() override;
++  void OnDeinitWindow(int nextWindowID) override;
++
++protected:
++  // implementation of CGUIWindow
++  void OnInitWindow() override;
++};
++
++} // namespace WEB
++} // namespace KODI
+--- /dev/null
++++ b/xbmc/cores/WebPlayer/WebPlayer.cpp
+@@ -0,0 +1,477 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "WebPlayer.h"
++
++#include "FileItem.h"
++#include "ServiceBroker.h"
++#include "WebPlayerDefs.h"
++#include "application/ApplicationComponents.h"
++#include "cores/DataCacheCore.h"
++#include "cores/VideoPlayer/Buffers/VideoBufferDRMPRIME.h"
++#include "cores/VideoPlayer/Interface/TimingConstants.h"
++#include "cores/VideoPlayer/Process/ProcessInfo.h"
++#include "cores/VideoPlayer/VideoRenderers/DebugInfo.h"
++#include "guilib/GUIComponent.h"
++#include "guilib/GUIWindowManager.h"
++#include "guilib/WindowIDs.h"
++#include "messaging/ApplicationMessenger.h"
++#include "utils/log.h"
++#include "windowing/GraphicContext.h"
++#include "windowing/WinSystem.h"
++
++#include <mutex>
++
++using namespace KODI::WEB;
++
++namespace
++{
++
++constexpr int RENDER_BUFFERS = 3;
++
++} // unnamed namespace
++
++CWebPlayer::CWebPlayer(IPlayerCallback& callback)
++  : IPlayer(callback),
++    m_renderManager(m_clock, this)
++{
++  m_processInfo.reset(CProcessInfo::CreateInstance());
++  m_processInfo->SetDataCache(&CServiceBroker::GetDataCacheCore());
++}
++
++CWebPlayer::~CWebPlayer()
++{
++  CloseFile();
++}
++
++bool CWebPlayer::OpenFile(const CFileItem& file, const CPlayerOptions& options)
++{
++  CloseFile();
++
++  m_manager = CServiceBroker::GetAppComponents().GetComponent<CWebClientManager>();
++  if (!m_manager || !m_manager->IsEnabled())
++  {
++    CLog::Log(LOGERROR, "CWebPlayer::{}: the web client is disabled", __FUNCTION__);
++    return false;
++  }
++
++  m_item = std::make_unique<CFileItem>(file);
++  m_options = options;
++  m_stop = false;
++  m_configured = false;
++  m_started = false;
++  m_shown = false;
++  m_mediaVideo = false;
++  m_mediaAudio = false;
++  m_mediaPlaying = false;
++  m_viewAvailable = false;
++  m_url = file.GetDynPath();
++  m_profile = file.GetProperty(PROPERTY_PROFILE).asString(DEFAULT_PROFILE);
++  m_fps = CServiceBroker::GetWinSystem()->GetGfxContext().GetFPS();
++
++  CVideoSettings videoSettings;
++  m_processInfo->SetVideoSettings(videoSettings);
++  m_processInfo->ResetVideoCodecInfo();
++  m_processInfo->SetSpeed(0.0f);
++  m_processInfo->SetTempo(1.0f);
++  m_processInfo->SetFrameAdvance(false);
++  m_processInfo->SetStateRealtime(true);
++  m_host = m_manager->GetHost();
++
++  m_clock.SetSpeed(DVD_PLAYSPEED_NORMAL);
++  m_clock.Discontinuity(0.0);
++  m_renderManager.PreInit();
++
++  std::unique_lock playLock(m_playLock);
++  m_opening = true;
++  m_openFailed = false;
++  playLock.unlock();
++
++  if (!m_manager->RequestView(m_profile, *this))
++  {
++    playLock.lock();
++    m_opening = false;
++    playLock.unlock();
++    CloseFile();
++    return false;
++  }
++
++  CServiceBroker::GetWinSystem()->RegisterRenderLoop(this);
++
++  playLock.lock();
++  m_opening = false;
++  if (m_openFailed)
++  {
++    playLock.unlock();
++    CLog::Log(LOGERROR, "CWebPlayer::{}: the web client failed while opening {}", __FUNCTION__,
++              UrlForLog(m_url));
++    CloseFile();
++    return false;
++  }
++  m_playing = true;
++  m_callback.OnPlayBackStarted(*m_item);
++  if (!m_mediaPlaying)
++    m_callback.OnPlayBackPaused();
++  return true;
++}
++
++bool CWebPlayer::HasVideo() const
++{
++  return m_mediaVideo;
++}
++
++bool CWebPlayer::HasAudio() const
++{
++  return m_mediaAudio;
++}
++
++bool CWebPlayer::CloseFile(bool reopen)
++{
++  if (!m_manager)
++    return true;
++
++  const bool wasPlaying = m_playing.exchange(false);
++  m_stop = true;
++  m_manager->ReleaseView(*this);
++  m_viewAvailable = false;
++  m_manager.reset();
++
++  CServiceBroker::GetWinSystem()->UnregisterRenderLoop(this);
++  m_renderManager.UnInit();
++  m_host = nullptr;
++  CServiceBroker::GetDataCacheCore().Reset();
++
++  if (wasPlaying)
++    m_callback.OnPlayBackStopped();
++  return true;
++}
++
++void CWebPlayer::Render(bool clear, uint32_t alpha, bool gui)
++{
++  m_renderManager.Render(clear, 0, alpha, gui);
++}
++
++bool CWebPlayer::CompositeVideoCapture(RENDERING::CAPTURE::CaptureResult& result)
++{
++  return m_renderManager.CompositeVideoCapture(result);
++}
++
++void CWebPlayer::FlushRenderer()
++{
++  m_renderManager.Flush(true, true);
++}
++
++void CWebPlayer::SetRenderViewMode(int mode, float zoom, float par, float shift, bool stretch)
++{
++  m_processInfo->GetVideoSettingsLocked().SetViewMode(mode, zoom, par, shift, stretch);
++  m_renderManager.SetVideoSettings(m_processInfo->GetVideoSettings());
++  m_renderManager.SetViewMode(mode);
++}
++
++float CWebPlayer::GetRenderAspectRatio() const
++{
++  return m_renderManager.GetAspectRatio();
++}
++
++void CWebPlayer::TriggerUpdateResolution()
++{
++  std::string stereoMode;
++  m_renderManager.TriggerUpdateResolution(0, 0, 0, stereoMode);
++}
++
++bool CWebPlayer::IsRenderingVideo() const
++{
++  return m_renderManager.IsConfigured();
++}
++
++void CWebPlayer::GetRects(CRect& source, CRect& dest, CRect& view) const
++{
++  m_renderManager.GetVideoRect(source, dest, view);
++}
++
++unsigned int CWebPlayer::GetOrientation() const
++{
++  return m_renderManager.GetOrientation();
++}
++
++bool CWebPlayer::Supports(ERENDERFEATURE feature) const
++{
++  return m_renderManager.Supports(feature);
++}
++
++bool CWebPlayer::Supports(ESCALINGMETHOD method) const
++{
++  return m_renderManager.Supports(method);
++}
++
++CVideoSettings CWebPlayer::GetVideoSettings() const
++{
++  return m_processInfo->GetVideoSettings();
++}
++
++void CWebPlayer::SetVideoSettings(CVideoSettings& settings)
++{
++  m_processInfo->SetVideoSettings(settings);
++  m_renderManager.SetVideoSettings(settings);
++}
++
++void CWebPlayer::FrameMove()
++{
++  m_renderManager.FrameMove();
++  UpdateVisibility();
++}
++
++void CWebPlayer::UpdateVisibility()
++{
++  const bool shown =
++      m_configured && m_manager &&
++      CServiceBroker::GetGUI()->GetWindowManager().GetActiveWindow() == WINDOW_FULLSCREEN_WEB;
++  if (shown == m_shown)
++    return;
++
++  m_shown = shown;
++  m_manager->SetActive(m_profile, shown);
++}
++
++void CWebPlayer::OnWebViewAvailable(const std::string& profile)
++{
++  CLog::Log(LOGINFO, "CWebPlayer::{}: view for profile \"{}\" loads {}", __FUNCTION__, profile,
++            UrlForLog(m_url));
++  m_viewAvailable = true;
++  m_manager->LoadUrl(profile, m_url);
++  m_manager->SetActive(profile, true);
++}
++
++void CWebPlayer::OnWebViewUnavailable(const std::string& profile, const std::string& message)
++{
++  CLog::Log(LOGERROR, "CWebPlayer::{}: no view for profile \"{}\": {}", __FUNCTION__, profile,
++            message);
++  StopFromClient();
++}
++
++void CWebPlayer::OnWebViewGone(const std::string& profile)
++{
++  CLog::Log(LOGINFO, "CWebPlayer::{}: the view for profile \"{}\" is gone", __FUNCTION__, profile);
++  m_viewAvailable = false;
++  StopFromClient();
++}
++
++void CWebPlayer::OnWebViewUnmapped(const std::string& profile)
++{
++  CLog::Log(LOGINFO, "CWebPlayer::{}: the client surface is gone", __FUNCTION__);
++}
++
++void CWebPlayer::OnWebViewUrl(const std::string& profile, const std::string& url)
++{
++  CLog::Log(LOGDEBUG, "CWebPlayer::{}: {}: {}", __FUNCTION__, profile, UrlForLog(url));
++}
++
++void CWebPlayer::OnWebViewTitle(const std::string& profile, const std::string& title)
++{
++  CLog::Log(LOGDEBUG, "CWebPlayer::{}: {}: the title changed", __FUNCTION__, profile);
++}
++
++void CWebPlayer::OnWebViewProgress(const std::string& profile, uint32_t percent)
++{
++  CLog::Log(LOGDEBUG, "CWebPlayer::{}: {}: {} percent", __FUNCTION__, profile, percent);
++}
++
++void CWebPlayer::OnWebViewNavigationState(const std::string& profile,
++                                          bool canGoBack,
++                                          bool canGoForward)
++{
++  CLog::Log(LOGDEBUG, "CWebPlayer::{}: {}: back {} forward {}", __FUNCTION__, profile, canGoBack,
++            canGoForward);
++}
++
++void CWebPlayer::OnWebViewError(const std::string& profile,
++                                WebViewError code,
++                                const std::string& message)
++{
++  if (code == WebViewError::CONFIG_FAILED)
++    StopFromClient();
++}
++
++void CWebPlayer::OnWebViewExit(const std::string& profile)
++{
++  CLog::Log(LOGINFO, "CWebPlayer::{}: the page of profile \"{}\" asks to leave", __FUNCTION__,
++            profile);
++  StopFromClient();
++}
++
++void CWebPlayer::OnWebViewMediaState(const std::string& profile,
++                                     bool video,
++                                     bool audio,
++                                     bool paused)
++{
++  CLog::Log(LOGDEBUG, "CWebPlayer::{}: {}: video {} audio {} paused {}", __FUNCTION__, profile,
++            video, audio, paused);
++  const bool playing = (video || audio) && !paused;
++
++  std::unique_lock lock(m_playLock);
++  const bool streamsChanged = m_mediaVideo != video || m_mediaAudio != audio;
++  const bool playingChanged = m_mediaPlaying != playing;
++  m_mediaVideo = video;
++  m_mediaAudio = audio;
++  m_mediaPlaying = playing;
++  if (!m_playing)
++    return;
++
++  CServiceBroker::GetDataCacheCore().SetSpeed(1.0f, playing ? 1.0f : 0.0f);
++  if (streamsChanged)
++    m_callback.OnAVChange();
++  if (!playingChanged)
++    return;
++  if (playing)
++    m_callback.OnPlayBackResumed();
++  else
++    m_callback.OnPlayBackPaused();
++}
++
++void CWebPlayer::OnWebViewFrame(const std::string& profile, CVideoBuffer* frame)
++{
++  if (!m_viewAvailable || m_stop || !m_host)
++  {
++    frame->Release();
++    return;
++  }
++
++  auto* page = static_cast<CVideoBufferDRMPRIME*>(frame);
++  ShowPage(page);
++}
++
++// a page described as a picture, which takes over the caller's reference to it
++void CWebPlayer::PagePicture(CVideoBufferDRMPRIME* page, VideoPicture& picture)
++{
++  picture.Reset();
++  picture.videoBuffer = page;
++  picture.iWidth = page->GetWidth();
++  picture.iHeight = page->GetHeight();
++  picture.iDisplayWidth = picture.iWidth;
++  picture.iDisplayHeight = picture.iHeight;
++  picture.pixelFormat = AV_PIX_FMT_DRM_PRIME;
++  picture.color_space = AVCOL_SPC_BT709;
++  picture.color_range = 1;
++  picture.color_primaries = AVCOL_PRI_BT709;
++  picture.color_transfer = AVCOL_TRC_BT709;
++  picture.chroma_position = AVCHROMA_LOC_UNSPECIFIED;
++  picture.pts = m_clock.GetClock();
++  picture.dts = DVD_NOPTS_VALUE;
++  page->SetPictureParams(picture);
++}
++
++void CWebPlayer::ShowPage(CVideoBufferDRMPRIME* page)
++{
++  VideoPicture picture;
++  PagePicture(page, picture);
++  ShowPicture(picture);
++}
++
++void CWebPlayer::ShowPicture(VideoPicture& picture)
++{
++  auto* buffer = static_cast<CVideoBufferDRMPRIME*>(picture.videoBuffer);
++  const AVDRMFrameDescriptor* descriptor = buffer->GetDescriptor();
++  const uint32_t format = descriptor->layers[0].format;
++
++  if (!m_configured || format != m_configuredFormat || picture.iWidth != m_configuredWidth ||
++      picture.iHeight != m_configuredHeight)
++  {
++    CLog::Log(LOGINFO, "CWebPlayer::{}: frames {}x{} format {:#x} modifier {:#x} planes {}",
++              __FUNCTION__, picture.iWidth, picture.iHeight, format,
++              descriptor->objects[0].format_modifier, descriptor->layers[0].nb_planes);
++    m_processInfo->SetVideoDimensions(picture.iWidth, picture.iHeight);
++    m_processInfo->SetVideoDAR(static_cast<float>(picture.iWidth) / picture.iHeight);
++    m_processInfo->SetVideoDecoderName("wayland", true);
++    m_processInfo->SetVideoPixelFormat("drm_prime");
++    m_processInfo->SetVideoFps(m_fps);
++    m_processInfo->SetVideoInterlaced(false);
++    m_processInfo->SetVideoDeintMethod("none");
++    m_configuredFormat = format;
++    m_configuredWidth = picture.iWidth;
++    m_configuredHeight = picture.iHeight;
++  }
++
++  // the renderer may also give way to another one for pictures of the same kind
++  if (!ConfigureRenderer(picture))
++    return;
++
++  if (!m_renderManager.AddVideoPicture(picture, m_stop, VS_INTERLACEMETHOD_NONE, false))
++    CLog::Log(LOGDEBUG, "CWebPlayer::{}: frame dropped, no free render buffer", __FUNCTION__);
++}
++
++bool CWebPlayer::ConfigureRenderer(const VideoPicture& picture)
++{
++  if (!m_renderManager.Configure(picture, m_fps, 0, RENDER_BUFFERS))
++  {
++    CLog::Log(LOGERROR, "CWebPlayer::{}: no renderer for the client's {}x{} buffers", __FUNCTION__,
++              picture.iWidth, picture.iHeight);
++    m_stop = true;
++    StopFromClient(true);
++    return false;
++  }
++
++  m_configured = true;
++  if (m_started)
++    return true;
++
++  m_started = true;
++  m_renderManager.ShowVideo(true);
++  if (m_options.fullscreen)
++    CServiceBroker::GetAppMessenger()->PostMsg(TMSG_SWITCHTOFULLSCREEN);
++  m_callback.OnAVStarted(*m_item);
++  return true;
++}
++
++void CWebPlayer::StopFromClient(bool error)
++{
++  std::unique_lock lock(m_playLock);
++  if (m_opening)
++  {
++    m_openFailed = true;
++    return;
++  }
++  if (!m_playing.exchange(false))
++    return;
++
++  if (error)
++    m_callback.OnPlayBackError();
++  else
++    m_callback.OnPlayBackEnded();
++}
++
++void CWebPlayer::GetDebugInfo(std::string& audio, std::string& video, std::string& general)
++{
++  audio.clear();
++  video = "web client frames through the Wayland host";
++  general.clear();
++}
++
++void CWebPlayer::UpdateClockSync(bool enabled)
++{
++  m_processInfo->SetRenderClockSync(enabled);
++}
++
++void CWebPlayer::UpdateRenderInfo(CRenderInfo& info)
++{
++  m_processInfo->UpdateRenderInfo(info);
++}
++
++void CWebPlayer::UpdateRenderBuffers(int queued, int discard, int free)
++{
++  m_processInfo->UpdateRenderBuffers(queued, discard, free);
++}
++
++void CWebPlayer::UpdateGuiRender(bool gui)
++{
++  m_processInfo->SetGuiRender(gui);
++}
++
++void CWebPlayer::UpdateVideoRender(bool video)
++{
++  m_processInfo->SetVideoRender(video);
++}
+--- /dev/null
++++ b/xbmc/cores/WebPlayer/WebPlayer.h
+@@ -0,0 +1,138 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "WebClientManager.h"
++#include "cores/IPlayer.h"
++#include "cores/VideoPlayer/DVDClock.h"
++#include "cores/VideoPlayer/VideoRenderers/RenderManager.h"
++#include "guilib/DispResource.h"
++#include "threads/CriticalSection.h"
++
++#include <atomic>
++#include <memory>
++
++class CFileItem;
++class CProcessInfo;
++class CVideoBufferDRMPRIME;
++
++namespace KODI
++{
++namespace WEB
++{
++
++/*!
++ * \brief Plays a web page: the view the client manager provides for the
++ * item's profile loads the URL, and the frames the client commits go
++ * through Kodi's video renderers, so the GUI composes over them like over
++ * any other video.
++ */
++class CWebPlayer : public IPlayer, public IRenderLoop, public IRenderMsg, public IWebViewObserver
++{
++public:
++  explicit CWebPlayer(IPlayerCallback& callback);
++  ~CWebPlayer() override;
++
++  // implementation of IPlayer
++  bool OpenFile(const CFileItem& file, const CPlayerOptions& options) override;
++  bool CloseFile(bool reopen = false) override;
++  bool IsPlaying() const override { return m_playing; }
++  bool CanPause() const override { return false; }
++  void Pause() override {}
++  bool HasVideo() const override;
++  bool HasAudio() const override;
++  bool CanSeek() const override { return false; }
++  void Seek(bool bPlus = true, bool bLargeStep = false, bool bChapterOverride = false) override {}
++  void SetSpeed(float speed) override {}
++  void Render(bool clear, uint32_t alpha = 255, bool gui = true) override;
++  bool CompositeVideoCapture(RENDERING::CAPTURE::CaptureResult& result) override;
++  void FlushRenderer() override;
++  void SetRenderViewMode(int mode, float zoom, float par, float shift, bool stretch) override;
++  float GetRenderAspectRatio() const override;
++  void TriggerUpdateResolution() override;
++  bool IsRenderingVideo() const override;
++  void GetRects(CRect& source, CRect& dest, CRect& view) const override;
++  unsigned int GetOrientation() const override;
++  bool Supports(ERENDERFEATURE feature) const override;
++  bool Supports(ESCALINGMETHOD method) const override;
++  CVideoSettings GetVideoSettings() const override;
++  void SetVideoSettings(CVideoSettings& settings) override;
++
++  // implementation of IRenderLoop
++  void FrameMove() override;
++
++  // implementation of IWebViewObserver
++  void OnWebViewAvailable(const std::string& profile) override;
++  void OnWebViewUnavailable(const std::string& profile, const std::string& message) override;
++  void OnWebViewGone(const std::string& profile) override;
++  void OnWebViewFrame(const std::string& profile, CVideoBuffer* frame) override;
++  void OnWebViewUnmapped(const std::string& profile) override;
++  void OnWebViewUrl(const std::string& profile, const std::string& url) override;
++  void OnWebViewTitle(const std::string& profile, const std::string& title) override;
++  void OnWebViewProgress(const std::string& profile, uint32_t percent) override;
++  void OnWebViewNavigationState(const std::string& profile,
++                                bool canGoBack,
++                                bool canGoForward) override;
++  void OnWebViewError(const std::string& profile,
++                      WebViewError code,
++                      const std::string& message) override;
++  void OnWebViewExit(const std::string& profile) override;
++  void OnWebViewMediaState(const std::string& profile,
++                           bool video,
++                           bool audio,
++                           bool paused) override;
++
++protected:
++  // implementation of IRenderMsg
++  void VideoParamsChange() override {}
++  void GetDebugInfo(std::string& audio, std::string& video, std::string& general) override;
++  void UpdateClockSync(bool enabled) override;
++  void UpdateRenderInfo(CRenderInfo& info) override;
++  void UpdateRenderBuffers(int queued, int discard, int free) override;
++  void UpdateGuiRender(bool gui) override;
++  void UpdateVideoRender(bool video) override;
++
++private:
++  bool ConfigureRenderer(const VideoPicture& picture);
++  void ShowPicture(VideoPicture& picture);
++  void PagePicture(CVideoBufferDRMPRIME* page, VideoPicture& picture);
++  void ShowPage(CVideoBufferDRMPRIME* page);
++  void UpdateVisibility();
++  void StopFromClient(bool error = false);
++
++  std::unique_ptr<CProcessInfo> m_processInfo;
++  CDVDClock m_clock;
++  CRenderManager m_renderManager;
++  std::shared_ptr<CWebClientManager> m_manager;
++  std::string m_profile;
++  std::string m_url;
++  std::atomic<bool> m_viewAvailable{false};
++  IWebHost* m_host{nullptr};
++  std::unique_ptr<CFileItem> m_item;
++  CPlayerOptions m_options;
++  std::atomic<bool> m_playing{false};
++  // a stop from the client while OpenFile() runs makes the open fail
++  CCriticalSection m_playLock;
++  bool m_opening{false};
++  bool m_openFailed{false};
++  volatile std::atomic_bool m_stop{false};
++  bool m_configured{false};
++  bool m_started{false};
++  uint32_t m_configuredFormat{0};
++  unsigned int m_configuredWidth{0};
++  unsigned int m_configuredHeight{0};
++  float m_fps{0.0f};
++  bool m_shown{false};
++  std::atomic<bool> m_mediaVideo{false};
++  std::atomic<bool> m_mediaAudio{false};
++  bool m_mediaPlaying{false};
++};
++
++} // namespace WEB
++} // namespace KODI
+--- /dev/null
++++ b/xbmc/cores/WebPlayer/WebPlayerDefs.h
+@@ -0,0 +1,39 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "URL.h"
++
++#include <string>
++
++namespace KODI
++{
++namespace WEB
++{
++
++//! \brief Name under which the web player is registered with the player factory
++constexpr const char* PLAYER_NAME = "WebPlayer";
++
++//! \brief Item property naming the web profile a page opens in; a web add-on's id or "default"
++constexpr const char* PROPERTY_PROFILE = "web.profile";
++
++//! \brief The profile of plain browsing
++constexpr const char* DEFAULT_PROFILE = "default";
++
++//! \brief \p url as the log shows it: without credentials, query, fragment and inline data
++inline std::string UrlForLog(const std::string& url)
++{
++  if (StringUtils::StartsWithNoCase(url, "data:"))
++    return "data:[REDACTED]";
++
++  return CURL::GetRedacted(CURL(url.substr(0, url.find_first_of("?#"))).GetWithoutOptions());
++}
++
++} // namespace WEB
++} // namespace KODI
+--- /dev/null
++++ b/xbmc/cores/WebPlayer/test/CMakeLists.txt
+@@ -0,0 +1,5 @@
++set(SOURCES TestWebClientManager.cpp
++            TestWebPlayerDefs.cpp)
++set(HEADERS)
++
++core_add_test_library(webplayer_test)
+--- /dev/null
++++ b/xbmc/cores/WebPlayer/test/TestWebClientManager.cpp
+@@ -0,0 +1,452 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "LangInfo.h"
++#include "ServiceBroker.h"
++#include "cores/WebPlayer/IWebHost.h"
++#include "cores/WebPlayer/WebClientManager.h"
++#include "dialogs/GUIDialogKaiToast.h"
++#include "filesystem/SpecialProtocol.h"
++#include "resources/LocalizeStrings.h"
++#include "resources/ResourcesComponent.h"
++#include "utils/StringUtils.h"
++
++#include <filesystem>
++#include <fstream>
++#include <memory>
++#include <mutex>
++#include <string>
++#include <vector>
++
++#include <gtest/gtest.h>
++#include <sys/stat.h>
++#include <unistd.h>
++
++using namespace KODI::WEB;
++
++namespace
++{
++
++constexpr const char* PROFILE = "manager-test";
++constexpr const char* URL = "https://example.invalid/app";
++
++class CFakeHost : public IWebHost
++{
++public:
++  bool Start(IWebHostObserver&, const WebOutputMode&) override { return true; }
++  void Stop() override {}
++  bool HasCapability(WebCapability capability) const override
++  {
++    return capability == WebCapability::VIEW_FRAMES && showsFrames;
++  }
++  bool IsValidName(const std::string&) const override { return true; }
++  void StartEngine(const std::string&) override { ++startEngine; }
++  void StopEngine() override {}
++  void WantView(const std::string& profile, const std::string&) override
++  {
++    wanted.push_back(profile);
++  }
++  void CloseView(const std::string&) override {}
++  void SetUserAgent(const std::string&, const std::string&) override {}
++  void SetViewport(const std::string&, uint32_t, uint32_t) override {}
++  bool AddUserScript(const std::string&, const std::string& name, const std::string&) override
++  {
++    scripts.push_back(name);
++    return opensScripts;
++  }
++  bool AddContentFilter(const std::string&, const std::string& name, const std::string&) override
++  {
++    filters.push_back(name);
++    return opensFilters;
++  }
++  void SetLayoutDirection(bool) override {}
++  void LoadUrl(const std::string&, const std::string& url) override { loaded.push_back(url); }
++  void Navigate(const std::string&, WebNavigation) override {}
++  void SetActive(const std::string&, bool) override {}
++  void SetOutputMode(const WebOutputMode&) override {}
++  void FrameDone() override {}
++
++  bool showsFrames{true};
++  bool opensScripts{true};
++  bool opensFilters{true};
++  int startEngine{0};
++  std::vector<std::string> scripts;
++  std::vector<std::string> filters;
++  std::vector<std::string> wanted;
++  std::vector<std::string> loaded;
++};
++
++// loads its page into the view it is handed, as CWebPlayer does
++class CFakePlayer : public IWebViewObserver
++{
++public:
++  explicit CFakePlayer(CWebClientManager& manager) : m_manager(manager) {}
++
++  void OnWebViewAvailable(const std::string& profile) override
++  {
++    ++available;
++    m_manager.LoadUrl(profile, URL);
++  }
++  void OnWebViewUnavailable(const std::string&, const std::string& message) override
++  {
++    ++unavailable;
++    unavailableMessage = message;
++  }
++  void OnWebViewGone(const std::string&) override { ++gone; }
++  void OnWebViewFrame(const std::string&, CVideoBuffer*) override {}
++  void OnWebViewUnmapped(const std::string&) override {}
++  void OnWebViewUrl(const std::string&, const std::string&) override {}
++  void OnWebViewTitle(const std::string&, const std::string&) override {}
++  void OnWebViewProgress(const std::string&, uint32_t) override {}
++  void OnWebViewNavigationState(const std::string&, bool, bool) override {}
++  void OnWebViewError(const std::string&, WebViewError code, const std::string& message) override
++  {
++    errors.push_back(code);
++    errorMessage = message;
++  }
++  void OnWebViewExit(const std::string&) override {}
++  void OnWebViewMediaState(const std::string&, bool, bool, bool) override {}
++
++  int available{0};
++  int unavailable{0};
++  int gone{0};
++  std::string unavailableMessage;
++  std::vector<WebViewError> errors;
++  std::string errorMessage;
++
++private:
++  CWebClientManager& m_manager;
++};
++
++class ToastQueue : public CGUIDialogKaiToast
++{
++public:
++  static TOASTQUEUE TakeNotifications()
++  {
++    std::unique_lock lock(m_critical);
++    TOASTQUEUE notifications;
++    notifications.swap(m_notifications);
++    return notifications;
++  }
++};
++
++} // unnamed namespace
++
++class TestWebClientManager : public testing::Test
++{
++protected:
++  void SetUp() override
++  {
++    ASSERT_TRUE(CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Load(
++        g_langInfo.GetLanguagePath(), "resource.language.en_gb"));
++    ToastQueue::TakeNotifications();
++    m_root = CSpecialProtocol::TranslatePath(std::string("special://profile/webprofiles/") +
++                                             PROFILE + "/");
++    std::filesystem::create_directories(m_root + "scripts");
++    std::filesystem::create_directories(m_root + "filters");
++    std::ofstream(m_root + "scripts/inject.js") << "window.injected = true;\n";
++    std::ofstream(m_root + "filters/block.txt") << "||ads.example^\n";
++
++    auto host = std::make_unique<CFakeHost>();
++    m_host = host.get();
++    ASSERT_TRUE(m_manager.StartHost(std::move(host), WebOutputMode{}));
++  }
++
++  void TearDown() override
++  {
++    m_manager.ReleaseView(m_player);
++    m_manager.Stop();
++    chmod((m_root + "filters").c_str(), S_IRWXU);
++    std::filesystem::remove_all(m_root);
++    ToastQueue::TakeNotifications();
++    CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Clear();
++  }
++
++  // the test plays the host thread: the engine comes up and creates the view
++  void OpenView()
++  {
++    ASSERT_TRUE(m_manager.RequestView(PROFILE, m_player));
++    m_manager.OnEngineReady();
++    m_manager.OnViewCreated(PROFILE);
++  }
++
++  void ExpectViewRefusedFor(const std::string& file)
++  {
++    EXPECT_EQ(m_player.available, 0);
++    EXPECT_TRUE(m_host->loaded.empty());
++    ASSERT_EQ(m_player.errors.size(), 1U);
++    EXPECT_EQ(m_player.errors.front(), WebViewError::CONFIG_FAILED);
++    EXPECT_NE(m_player.errorMessage.find(file), std::string::npos) << m_player.errorMessage;
++    const auto notifications = ToastQueue::TakeNotifications();
++    ASSERT_EQ(notifications.size(), 1U);
++    EXPECT_EQ(notifications.front().description, m_player.errorMessage);
++  }
++
++  std::string m_root;
++  CWebClientManager m_manager;
++  CFakeHost* m_host{nullptr};
++  CFakePlayer m_player{m_manager};
++};
++
++TEST_F(TestWebClientManager, AViewWithItsFilesIsHandedOut)
++{
++  OpenView();
++
++  EXPECT_EQ(m_host->scripts, std::vector<std::string>{"inject.js"});
++  EXPECT_EQ(m_host->filters, std::vector<std::string>{"block.txt"});
++  EXPECT_EQ(m_player.available, 1);
++  EXPECT_EQ(m_host->loaded, std::vector<std::string>{URL});
++  EXPECT_TRUE(m_player.errors.empty());
++  EXPECT_TRUE(ToastQueue::TakeNotifications().empty());
++}
++
++TEST_F(TestWebClientManager, AProfileWithoutFilesIsHandedOut)
++{
++  std::filesystem::remove_all(m_root + "filters");
++  std::filesystem::remove(m_root + "scripts/inject.js");
++
++  OpenView();
++
++  EXPECT_TRUE(m_host->scripts.empty());
++  EXPECT_TRUE(m_host->filters.empty());
++  EXPECT_EQ(m_player.available, 1);
++  EXPECT_TRUE(m_player.errors.empty());
++}
++
++TEST_F(TestWebClientManager, AScriptTheHostCannotOpenRefusesTheView)
++{
++  m_host->opensScripts = false;
++
++  OpenView();
++
++  ExpectViewRefusedFor("inject.js");
++}
++
++TEST_F(TestWebClientManager, AFilterTheHostCannotOpenRefusesTheView)
++{
++  m_host->opensFilters = false;
++
++  OpenView();
++
++  ExpectViewRefusedFor("block.txt");
++}
++
++TEST_F(TestWebClientManager, ADirectoryThatCannotBeListedRefusesTheView)
++{
++  if (geteuid() == 0)
++    GTEST_SKIP() << "root lists a directory of mode 000";
++  ASSERT_EQ(chmod((m_root + "filters").c_str(), 0), 0);
++
++  OpenView();
++
++  EXPECT_TRUE(m_host->filters.empty());
++  ExpectViewRefusedFor("filters");
++}
++
++TEST(TestWebClientManagerHost, AHostThatShowsNoFramesIsNotRun)
++{
++  CWebClientManager manager;
++  auto host = std::make_unique<CFakeHost>();
++  host->showsFrames = false;
++
++  EXPECT_FALSE(manager.StartHost(std::move(host), WebOutputMode{}));
++  EXPECT_FALSE(manager.IsEnabled());
++}
++
++// tears its view down when it stops
++class CViewDroppingHost : public CFakeHost
++{
++public:
++  explicit CViewDroppingHost(CWebClientManager& manager) : m_manager(manager) {}
++
++  void Stop() override { m_manager.OnViewDestroyed(PROFILE); }
++
++private:
++  CWebClientManager& m_manager;
++};
++
++TEST_F(TestWebClientManager, AHostStoppedUnderAnOpenViewQueuesNoNotification)
++{
++  m_manager.Stop();
++  auto host = std::make_unique<CViewDroppingHost>(m_manager);
++  m_host = host.get();
++  ASSERT_TRUE(m_manager.StartHost(std::move(host), WebOutputMode{}));
++  OpenView();
++
++  m_manager.Stop();
++
++  EXPECT_EQ(m_player.gone, 1);
++  EXPECT_TRUE(ToastQueue::TakeNotifications().empty());
++}
++
++TEST_F(TestWebClientManager, AnEngineExitWithoutAViewEndsTheRequest)
++{
++  ASSERT_TRUE(m_manager.RequestView(PROFILE, m_player));
++  m_manager.OnEngineReady();
++
++  m_manager.OnEngineExited(true, "exited with status 1");
++
++  EXPECT_EQ(m_host->startEngine, 1);
++  EXPECT_EQ(m_player.unavailable, 1);
++  EXPECT_EQ(m_player.gone, 0);
++  EXPECT_EQ(m_manager.GetState(), CWebClientManager::State::FAILED);
++  const auto& localizeStrings = CServiceBroker::GetResourcesComponent().GetLocalizeStrings();
++  const auto notifications = ToastQueue::TakeNotifications();
++  ASSERT_EQ(notifications.size(), 1U);
++  EXPECT_EQ(notifications.front().caption,
++            StringUtils::Format(localizeStrings.Get(13329), PROFILE));
++  EXPECT_EQ(notifications.front().description, localizeStrings.Get(40275));
++}
++
++TEST_F(TestWebClientManager, AnEngineExitWhileStartingEndsTheRequest)
++{
++  ASSERT_TRUE(m_manager.RequestView(PROFILE, m_player));
++
++  m_manager.OnEngineExited(true, "exited with status 1");
++
++  EXPECT_EQ(m_host->startEngine, 1);
++  EXPECT_EQ(m_player.unavailable, 1);
++  EXPECT_EQ(m_player.gone, 0);
++  EXPECT_EQ(m_manager.GetState(), CWebClientManager::State::FAILED);
++  const auto& localizeStrings = CServiceBroker::GetResourcesComponent().GetLocalizeStrings();
++  const auto notifications = ToastQueue::TakeNotifications();
++  ASSERT_EQ(notifications.size(), 1U);
++  EXPECT_EQ(notifications.front().description, localizeStrings.Get(40274));
++}
++
++TEST_F(TestWebClientManager, AnEngineThatCouldNotBeStartedEndsTheRequest)
++{
++  ASSERT_TRUE(m_manager.RequestView(PROFILE, m_player));
++
++  m_manager.OnEngineExited(false, "the command is missing");
++
++  EXPECT_EQ(m_host->startEngine, 1);
++  EXPECT_EQ(m_player.unavailable, 1);
++  EXPECT_EQ(m_player.gone, 0);
++  EXPECT_EQ(m_manager.GetState(), CWebClientManager::State::FAILED);
++  const auto& localizeStrings = CServiceBroker::GetResourcesComponent().GetLocalizeStrings();
++  const auto notifications = ToastQueue::TakeNotifications();
++  ASSERT_EQ(notifications.size(), 1U);
++  EXPECT_EQ(notifications.front().description, localizeStrings.Get(40274));
++}
++
++TEST_F(TestWebClientManager, TheNextRequestStartsTheEngineAgain)
++{
++  ASSERT_TRUE(m_manager.RequestView(PROFILE, m_player));
++  m_manager.OnEngineReady();
++  m_manager.OnEngineExited(true, "exited with status 1");
++  m_manager.ReleaseView(m_player);
++
++  ASSERT_TRUE(m_manager.RequestView(PROFILE, m_player));
++  EXPECT_EQ(m_host->startEngine, 2);
++
++  m_manager.OnEngineReady();
++  EXPECT_EQ(m_host->wanted, (std::vector<std::string>{PROFILE, PROFILE}));
++
++  m_manager.OnViewCreated(PROFILE);
++  EXPECT_EQ(m_player.available, 1);
++}
++
++TEST_F(TestWebClientManager, AnEngineExitWithAViewSendsGoneOnce)
++{
++  OpenView();
++  ASSERT_EQ(m_player.available, 1);
++
++  m_manager.OnEngineExited(true, "exited with status 1");
++
++  EXPECT_EQ(m_player.gone, 1);
++  EXPECT_EQ(m_player.unavailable, 0);
++  EXPECT_EQ(m_host->startEngine, 1);
++  EXPECT_EQ(m_manager.GetState(), CWebClientManager::State::FAILED);
++  const auto& localizeStrings = CServiceBroker::GetResourcesComponent().GetLocalizeStrings();
++  const auto notifications = ToastQueue::TakeNotifications();
++  ASSERT_EQ(notifications.size(), 1U);
++  EXPECT_EQ(notifications.front().caption, PROFILE);
++  EXPECT_EQ(notifications.front().description, localizeStrings.Get(40275));
++}
++
++TEST_F(TestWebClientManager, AViewDestroyedBeforeTheExitIsToldOnce)
++{
++  OpenView();
++  ASSERT_EQ(m_player.available, 1);
++
++  m_manager.OnViewDestroyed(PROFILE);
++  m_manager.OnEngineExited(true, "exited with status 1");
++
++  EXPECT_EQ(m_player.gone, 1);
++  EXPECT_EQ(m_player.unavailable, 0);
++  EXPECT_EQ(m_host->startEngine, 1);
++  EXPECT_EQ(m_manager.GetState(), CWebClientManager::State::FAILED);
++  const auto& localizeStrings = CServiceBroker::GetResourcesComponent().GetLocalizeStrings();
++  const auto notifications = ToastQueue::TakeNotifications();
++  ASSERT_EQ(notifications.size(), 1U);
++  EXPECT_EQ(notifications.front().description, localizeStrings.Get(40275));
++}
++
++TEST_F(TestWebClientManager, AReleasedRequestIsNotToldOfTheExit)
++{
++  ASSERT_TRUE(m_manager.RequestView(PROFILE, m_player));
++  m_manager.OnEngineReady();
++  m_manager.ReleaseView(m_player);
++
++  m_manager.OnEngineExited(true, "exited with status 1");
++
++  EXPECT_EQ(m_player.unavailable, 0);
++  EXPECT_EQ(m_player.gone, 0);
++  EXPECT_EQ(m_host->startEngine, 1);
++  EXPECT_TRUE(ToastQueue::TakeNotifications().empty());
++}
++
++TEST_F(TestWebClientManager, ASuccessorRequestIsToldOnceOnTheExit)
++{
++  OpenView();
++  ASSERT_EQ(m_player.available, 1);
++  m_manager.ReleaseView(m_player);
++  CFakePlayer second(m_manager);
++  ASSERT_TRUE(m_manager.RequestView(PROFILE, second));
++
++  m_manager.OnViewDestroyed(PROFILE);
++  m_manager.OnEngineExited(true, "exited with status 1");
++
++  EXPECT_EQ(second.unavailable, 1);
++  EXPECT_EQ(second.gone, 0);
++  EXPECT_EQ(m_player.unavailable, 0);
++  EXPECT_EQ(m_player.gone, 0);
++  EXPECT_EQ(m_host->startEngine, 1);
++  EXPECT_EQ(m_manager.GetState(), CWebClientManager::State::FAILED);
++  const auto& localizeStrings = CServiceBroker::GetResourcesComponent().GetLocalizeStrings();
++  const auto notifications = ToastQueue::TakeNotifications();
++  ASSERT_EQ(notifications.size(), 1U);
++  EXPECT_EQ(notifications.front().description, localizeStrings.Get(40275));
++  m_manager.ReleaseView(second);
++}
++
++TEST_F(TestWebClientManager, AViewTheEngineRefusesIsToldOnce)
++{
++  ASSERT_TRUE(m_manager.RequestView(PROFILE, m_player));
++  m_manager.OnEngineReady();
++
++  m_manager.OnViewUnavailable(PROFILE, "the uplink cannot be bound");
++
++  EXPECT_EQ(m_player.unavailable, 1);
++  EXPECT_EQ(m_player.unavailableMessage, "the uplink cannot be bound");
++  EXPECT_EQ(m_player.gone, 0);
++  const auto& localizeStrings = CServiceBroker::GetResourcesComponent().GetLocalizeStrings();
++  const auto notifications = ToastQueue::TakeNotifications();
++  ASSERT_EQ(notifications.size(), 1U);
++  EXPECT_EQ(notifications.front().description,
++            StringUtils::Format(localizeStrings.Get(40276), "the uplink cannot be bound"));
++
++  m_manager.OnEngineExited(true, "exited with status 1");
++
++  EXPECT_EQ(m_player.unavailable, 1);
++  EXPECT_EQ(m_player.gone, 0);
++  EXPECT_EQ(m_host->startEngine, 1);
++  EXPECT_EQ(m_manager.GetState(), CWebClientManager::State::FAILED);
++  EXPECT_TRUE(ToastQueue::TakeNotifications().empty());
++}
+--- /dev/null
++++ b/xbmc/cores/WebPlayer/test/TestWebPlayerDefs.cpp
+@@ -0,0 +1,62 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "ServiceBroker.h"
++#include "application/ApplicationComponents.h"
++#include "application/ApplicationContentGeometry.h"
++#include "cores/WebPlayer/WebPlayerDefs.h"
++#include "utils/Geometry.h"
++
++#include <gtest/gtest.h>
++
++using namespace KODI::WEB;
++
++TEST(TestWebPlayerDefs, UrlForLogDropsCredentialsQueryAndFragment)
++{
++  EXPECT_EQ(UrlForLog("https://user:secret@example.com/watch/page?token=MARK#MARK"),
++            "https://USERNAME:PASSWORD@example.com/watch/page");
++  EXPECT_EQ(UrlForLog("http://example.com:8080/?token=MARK"), "http://example.com:8080/");
++  EXPECT_EQ(UrlForLog("https://example.com/watch/page#MARK"), "https://example.com/watch/page");
++  EXPECT_EQ(UrlForLog("https://user:secret@example.com/watch/page"),
++            "https://USERNAME:PASSWORD@example.com/watch/page");
++}
++
++TEST(TestWebPlayerDefs, UrlForLogDropsQueryOfEveryScheme)
++{
++  EXPECT_EQ(UrlForLog("file:///srv/app/index.html?token=MARK#MARK"), "file:///srv/app/index.html");
++  EXPECT_EQ(UrlForLog("wss://user:secret@example.com/socket?token=MARK"),
++            "wss://USERNAME:PASSWORD@example.com/socket");
++  EXPECT_EQ(UrlForLog("blob:https://example.com/0af3c1d2?MARK"),
++            "blob:https://example.com/0af3c1d2");
++}
++
++TEST(TestWebPlayerDefs, UrlForLogKeepsEmpty)
++{
++  EXPECT_EQ(UrlForLog(""), "");
++}
++
++TEST(TestWebPlayerDefs, UrlForLogKeepsAboutBlank)
++{
++  EXPECT_EQ(UrlForLog("about:blank"), "about:blank");
++}
++
++TEST(TestWebPlayerDefs, UrlForLogDropsInlineData)
++{
++  EXPECT_EQ(UrlForLog("data:text/html,<p>MARK</p>"), "data:[REDACTED]");
++  EXPECT_EQ(UrlForLog("data:text/html;base64,TUFSSw==#MARK"), "data:[REDACTED]");
++}
++
++TEST(TestWebPlayerDefs, ContentGeometryAtRestDescribesNoPage)
++{
++  const auto geometry =
++      CServiceBroker::GetAppComponents().GetComponent<CApplicationContentGeometry>();
++  geometry->Clear();
++
++  EXPECT_FALSE(KODI::VIDEO::GEOMETRY::DescribesFrame(geometry->GetRenderInputs().geometry,
++                                                     CRect(0.0f, 0.0f, 1920.0f, 1080.0f)));
++}
+--- a/xbmc/cores/playercorefactory/PlayerCoreConfig.cpp
++++ b/xbmc/cores/playercorefactory/PlayerCoreConfig.cpp
+@@ -19,6 +19,9 @@
+ #ifdef TARGET_WEBOS
+ #include "VideoPlayerWebOS.h"
+ #endif
++#if defined(HAVE_WAYLAND_SERVER)
++#include "cores/WebPlayer/WebPlayer.h"
++#endif
+ #include "utils/StringUtils.h"
+ #include "utils/XBMCTinyXML.h"
+ #include "utils/log.h"
+@@ -67,6 +70,12 @@ std::shared_ptr<IPlayer> CPlayerCoreConf
+   {
+     player = std::make_shared<CExternalPlayer>(callback);
+   }
++#if defined(HAVE_WAYLAND_SERVER)
++  else if (m_type.compare("web") == 0)
++  {
++    player = std::make_shared<KODI::WEB::CWebPlayer>(callback);
++  }
++#endif
+ 
+ #if defined(HAS_UPNP)
+   else if (m_type.compare("remote") == 0)
+--- a/xbmc/cores/playercorefactory/PlayerCoreFactory.cpp
++++ b/xbmc/cores/playercorefactory/PlayerCoreFactory.cpp
+@@ -15,6 +15,7 @@
+ #include "URL.h"
+ #include "cores/IPlayerCallback.h"
+ #include "cores/VideoPlayer/Interface/InputStreamConstants.h"
++#include "cores/WebPlayer/WebPlayerDefs.h"
+ #include "dialogs/GUIDialogContextMenu.h"
+ #include "music/MusicFileItemClassify.h"
+ #include "profiles/ProfileManager.h"
+@@ -89,6 +90,10 @@ void CPlayerCoreFactory::GetPlayers(std:
+ 
+   for (auto& conf : m_vecPlayerConfigs)
+   {
++    // the web player plays web apps only, which ask for it by name
++    if (conf->m_name == KODI::WEB::PLAYER_NAME)
++      continue;
++
+     if (audio == conf->m_bPlaysAudio && video == conf->m_bPlaysVideo)
+     {
+       if (std::ranges::find(players, conf->m_name) != players.end())
+@@ -381,6 +386,12 @@ bool CPlayerCoreFactory::LoadConfigurati
+     auto retroPlayer = std::make_unique<CPlayerCoreConfig>("RetroPlayer", "game", nullptr);
+     retroPlayer->m_bPlaysGame = true;
+     m_vecPlayerConfigs.emplace_back(std::move(retroPlayer));
++
++#if defined(HAVE_WAYLAND_SERVER)
++    auto webPlayer = std::make_unique<CPlayerCoreConfig>(KODI::WEB::PLAYER_NAME, "web", nullptr);
++    webPlayer->m_bPlaysVideo = true;
++    m_vecPlayerConfigs.emplace_back(std::move(webPlayer));
++#endif
+   }
+ 
+   if (StringUtils::CompareNoCase(pConfig->Value(), "playercorefactory") != 0)
+--- a/xbmc/guilib/GUIWindow.cpp
++++ b/xbmc/guilib/GUIWindow.cpp
+@@ -384,7 +384,7 @@ void CGUIWindow::Close_Internal(bool for
+     return;
+ 
+   forceClose |= (nextWindowID == WINDOW_FULLSCREEN_VIDEO ||
+-                 nextWindowID == WINDOW_FULLSCREEN_GAME);
++                 nextWindowID == WINDOW_FULLSCREEN_GAME || nextWindowID == WINDOW_FULLSCREEN_WEB);
+ 
+   if (!forceClose && HasAnimation(ANIM_TYPE_WINDOW_CLOSE))
+   {
+--- a/xbmc/guilib/GUIWindowManager.cpp
++++ b/xbmc/guilib/GUIWindowManager.cpp
+@@ -152,6 +152,9 @@ constexpr int MAX_BUFFER_AGE = 10;
+ 
+ /* Game related include files */
+ #include "cores/RetroPlayer/guiwindows/GameWindowFullScreen.h"
++#if defined(HAVE_WAYLAND_SERVER)
++#include "cores/WebPlayer/GUIWindowFullScreenWeb.h"
++#endif
+ #include "games/agents/windows/GUIAgentWindow.h"
+ #include "games/cheats/dialogs/DialogGameCheats.h"
+ #include "games/controllers/windows/GUIControllerWindow.h"
+@@ -371,6 +374,9 @@ void CGUIWindowManager::CreateWindows()
+   Add(new GAME::CDialogGameIndicators);
+   Add(new GAME::CDialogGameCheats);
+   Add(new RETRO::CGameWindowFullScreen);
++#if defined(HAVE_WAYLAND_SERVER)
++  Add(new WEB::CGUIWindowFullScreenWeb);
++#endif
+ }
+ 
+ bool CGUIWindowManager::DestroyWindows()
+@@ -503,6 +509,7 @@ bool CGUIWindowManager::DestroyWindows()
+     DestroyWindow(WINDOW_DIALOG_GAME_ACHIEVEMENTS);
+     DestroyWindow(WINDOW_DIALOG_GAME_CHEATS);
+     DestroyWindow(WINDOW_FULLSCREEN_GAME);
++    DestroyWindow(WINDOW_FULLSCREEN_WEB);
+ 
+     Remove(WINDOW_SETTINGS_SERVICE);
+     Remove(WINDOW_SETTINGS_MYPVR);
+@@ -1047,12 +1054,17 @@ bool CGUIWindowManager::SwitchToFullScre
+       windowID = WINDOW_FULLSCREEN_GAME;
+   }
+ 
++  // See if we're showing a web page
++  else if (appPlayer->IsWebPlaying())
++    windowID = WINDOW_FULLSCREEN_WEB;
++
+   // See if we're playing a video
+   else if (activeWindowID != WINDOW_FULLSCREEN_VIDEO && appPlayer->IsPlayingVideo())
+     windowID = WINDOW_FULLSCREEN_VIDEO;
+ 
+   // See if we're playing an audio song
+-  if (activeWindowID != WINDOW_VISUALISATION && appPlayer->IsPlayingAudio())
++  if (activeWindowID != WINDOW_VISUALISATION && !appPlayer->IsWebPlaying() &&
++      appPlayer->IsPlayingAudio())
+     windowID = WINDOW_VISUALISATION;
+ 
+   if (windowID != WINDOW_INVALID && (force || windowID != activeWindowID))
+--- a/xbmc/guilib/WindowIDs.dox
++++ b/xbmc/guilib/WindowIDs.dox
+@@ -144,6 +144,7 @@ This page shows the window names, the wi
+ | VideoMenu               | WINDOW_VIDEO_MENU                    | 12902     | none                                |                                    |
+ | VideoTimeSeek           | WINDOW_VIDEO_TIME_SEEK               | 12905     | none                                |                                    |
+ | FullscreenGame          | WINDOW_FULLSCREEN_GAME               | 12906     | none                                |                                    |
++| FullscreenWeb           | WINDOW_FULLSCREEN_WEB                | 12907     | WebFullScreen.xml                   |                                    |
+ | Splash                  | WINDOW_SPLASH                        | 12997     | none                                |                                    |
+ | StartWindow             | WINDOW_START                         | 12998     | shortcut to the current startwindow |                                    |
+ | Startup                 | WINDOW_STARTUP_ANIM                  | 12999     | Startup.xml                         |                                    |
+--- a/xbmc/guilib/WindowIDs.h
++++ b/xbmc/guilib/WindowIDs.h
+@@ -199,6 +199,7 @@
+ #define WINDOW_VIDEO_TIME_SEEK            12905 // virtual window for time seeking during fullscreen video
+ 
+ #define WINDOW_FULLSCREEN_GAME            12906
++#define WINDOW_FULLSCREEN_WEB             12907
+ 
+ #define WINDOW_SPLASH                     12997 // splash window
+ #define WINDOW_START                      12998 // first window to load
+--- a/xbmc/input/InputManager.cpp
++++ b/xbmc/input/InputManager.cpp
+@@ -637,7 +637,8 @@ bool CInputManager::HandleKey(const CKey
+     return true;
+   }
+ 
+-  if (iWin != WINDOW_FULLSCREEN_VIDEO && iWin != WINDOW_FULLSCREEN_GAME)
++  if (iWin != WINDOW_FULLSCREEN_VIDEO && iWin != WINDOW_FULLSCREEN_GAME &&
++      iWin != WINDOW_FULLSCREEN_WEB)
+   {
+     // current active window isnt the fullscreen window
+     // just use corresponding section from keymap.xml
+--- a/xbmc/input/WindowTranslator.cpp
++++ b/xbmc/input/WindowTranslator.cpp
+@@ -147,6 +147,7 @@ const CWindowTranslator::WindowMapByName
+     {"fullscreenradioinput", WINDOW_FULLSCREEN_RADIO_INPUT},
+ 
+     {"fullscreengame", WINDOW_FULLSCREEN_GAME},
++    {"fullscreenweb", WINDOW_FULLSCREEN_WEB},
+     {"visualisation", WINDOW_VISUALISATION},
+     {"slideshow", WINDOW_SLIDESHOW},
+     {"weather", WINDOW_WEATHER},

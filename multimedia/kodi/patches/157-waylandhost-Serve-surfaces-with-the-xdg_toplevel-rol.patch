@@ -1,0 +1,1124 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Daniel Golle <daniel@makrotopia.org>
+Date: Tue, 3 Nov 2026 17:06:40 +0000
+Subject: [PATCH] [waylandhost] Serve surfaces with the xdg_toplevel role
+
+Clients create surfaces through wl_compositor and give them the
+xdg_toplevel role. The host configures every toplevel fullscreen at
+the screen's size, maps a surface once its client has acknowledged
+that and committed a buffer, and sends every surface a configure for
+the new size when the display is reset for a new mode. Committed
+client buffers are handed to an observer, which shows them through
+Kodi's renderers, and the observer learns when a surface goes away. A
+renderer may still hold a buffer after the host has stopped; unlocking
+it then sends nothing, as its client is gone with the host. Frame
+callbacks and presentation feedback complete when Kodi reports a
+display refresh. An shm buffer is released as soon as it is attached,
+as only dmabuf content reaches the screen.
+
+The server side of the wayland-protocols definitions is generated
+with wayland-scanner.
+
+Signed-off-by: Daniel Golle <daniel@makrotopia.org>
+---
+ .../platform/linux/waylandhost/CMakeLists.txt |  30 +-
+ .../linux/waylandhost/WaylandBuffer.cpp       |  65 +++
+ .../linux/waylandhost/WaylandBuffer.h         |  96 +++++
+ .../linux/waylandhost/WaylandHost.cpp         | 379 ++++++++++++++++++
+ xbmc/platform/linux/waylandhost/WaylandHost.h |  32 ++
+ .../linux/waylandhost/WaylandSurface.cpp      | 245 +++++++++++
+ .../linux/waylandhost/WaylandSurface.h        |  97 +++++
+ 7 files changed, 942 insertions(+), 2 deletions(-)
+ create mode 100644 xbmc/platform/linux/waylandhost/WaylandBuffer.cpp
+ create mode 100644 xbmc/platform/linux/waylandhost/WaylandBuffer.h
+ create mode 100644 xbmc/platform/linux/waylandhost/WaylandSurface.cpp
+ create mode 100644 xbmc/platform/linux/waylandhost/WaylandSurface.h
+
+--- a/xbmc/platform/linux/waylandhost/CMakeLists.txt
++++ b/xbmc/platform/linux/waylandhost/CMakeLists.txt
+@@ -1,7 +1,33 @@
+ if(TARGET ${APP_NAME_LC}::WaylandServer)
+-  set(SOURCES WaylandHost.cpp)
++  set(PROTOCOLS ${WAYLAND_SERVER_PROTOCOLS})
+ 
+-  set(HEADERS WaylandHost.h)
++  set(SOURCES WaylandBuffer.cpp
++              WaylandHost.cpp
++              WaylandSurface.cpp)
++
++  set(HEADERS WaylandBuffer.h
++              WaylandHost.h
++              WaylandSurface.h)
++
++  foreach(protocol ${PROTOCOLS})
++    string(REPLACE ":" ";" protocol ${protocol})
++    list(GET protocol 0 name)
++    list(GET protocol 1 xml)
++    set(header ${CMAKE_CURRENT_BINARY_DIR}/${name}-server-protocol.h)
++    set(code ${CMAKE_CURRENT_BINARY_DIR}/${name}-protocol.c)
++    add_custom_command(OUTPUT ${header}
++                       COMMAND ${WAYLAND_SCANNER_EXECUTABLE} server-header ${xml} ${header}
++                       DEPENDS ${xml}
++                       COMMENT "Generating ${name} server header")
++    add_custom_command(OUTPUT ${code}
++                       COMMAND ${WAYLAND_SCANNER_EXECUTABLE} private-code ${xml} ${code}
++                       DEPENDS ${xml} ${header}
++                       COMMENT "Generating ${name} protocol code")
++    list(APPEND SOURCES ${code})
++    list(APPEND HEADERS ${header})
++  endforeach()
++
++  include_directories(${CMAKE_CURRENT_BINARY_DIR})
+ 
+   core_add_library(platform_linux_waylandhost)
+ endif()
+--- /dev/null
++++ b/xbmc/platform/linux/waylandhost/WaylandBuffer.cpp
+@@ -0,0 +1,65 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "WaylandBuffer.h"
++
++#include "WaylandHost.h"
++
++#include <unistd.h>
++#include <wayland-server-core.h>
++#include <wayland-server-protocol.h>
++
++using namespace KODI::WAYLANDHOST;
++
++CWaylandBuffer::CWaylandBuffer(std::weak_ptr<CWaylandTaskQueue> tasks,
++                               uint32_t width,
++                               uint32_t height,
++                               uint32_t format,
++                               uint64_t modifier,
++                               const std::array<DmaBufPlane, MAX_PLANES>& planes,
++                               unsigned int planeCount)
++  : m_tasks(std::move(tasks)),
++    m_width(width),
++    m_height(height),
++    m_format(format),
++    m_modifier(modifier),
++    m_planes(planes),
++    m_planeCount(planeCount)
++{
++}
++
++CWaylandBuffer::~CWaylandBuffer()
++{
++  for (unsigned int i = 0; i < m_planeCount; ++i)
++  {
++    if (m_planes[i].fd >= 0)
++      close(m_planes[i].fd);
++  }
++}
++
++void CWaylandBuffer::Lock()
++{
++  ++m_locks;
++}
++
++void CWaylandBuffer::Unlock()
++{
++  if (--m_locks > 0)
++    return;
++
++  if (const auto tasks = m_tasks.lock())
++    tasks->Post([buffer = shared_from_this()]() { buffer->SendRelease(); });
++}
++
++void CWaylandBuffer::SendRelease()
++{
++  if (m_current || IsLocked() || !m_resource)
++    return;
++
++  wl_buffer_send_release(m_resource);
++}
+--- /dev/null
++++ b/xbmc/platform/linux/waylandhost/WaylandBuffer.h
+@@ -0,0 +1,96 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <array>
++#include <atomic>
++#include <cstdint>
++#include <memory>
++
++struct wl_resource;
++
++namespace KODI
++{
++namespace WAYLANDHOST
++{
++
++class CWaylandTaskQueue;
++
++struct DmaBufPlane
++{
++  int fd{-1};
++  uint32_t offset{0};
++  uint32_t stride{0};
++};
++
++/*!
++ * \brief A dmabuf-backed wl_buffer a client attached to one of its surfaces.
++ *
++ * The host keeps the planes' file descriptors open for as long as the object
++ * lives, so a consumer may hold the buffer after the client destroyed the
++ * wl_buffer, and after the host stopped. wl_buffer.release is sent once the
++ * surface no longer shows the buffer and no consumer holds a lock on it.
++ */
++class CWaylandBuffer : public std::enable_shared_from_this<CWaylandBuffer>
++{
++public:
++  static constexpr unsigned int MAX_PLANES = 4;
++
++  CWaylandBuffer(std::weak_ptr<CWaylandTaskQueue> tasks,
++                 uint32_t width,
++                 uint32_t height,
++                 uint32_t format,
++                 uint64_t modifier,
++                 const std::array<DmaBufPlane, MAX_PLANES>& planes,
++                 unsigned int planeCount);
++  ~CWaylandBuffer();
++
++  CWaylandBuffer(const CWaylandBuffer&) = delete;
++  CWaylandBuffer& operator=(const CWaylandBuffer&) = delete;
++
++  uint32_t GetWidth() const { return m_width; }
++  uint32_t GetHeight() const { return m_height; }
++  uint32_t GetFormat() const { return m_format; }
++  uint64_t GetModifier() const { return m_modifier; }
++  unsigned int GetPlaneCount() const { return m_planeCount; }
++  const DmaBufPlane& GetPlane(unsigned int index) const { return m_planes[index]; }
++
++  /*!
++   * \brief Keep the buffer from being released to the client; any thread
++   */
++  void Lock();
++
++  /*!
++   * \brief Drop a lock taken with Lock(); any thread
++   */
++  void Unlock();
++
++  // host thread only
++  void SetResource(wl_resource* resource) { m_resource = resource; }
++  wl_resource* GetResource() const { return m_resource; }
++  void SetCurrent(bool current) { m_current = current; }
++  bool IsCurrent() const { return m_current; }
++  bool IsLocked() const { return m_locks.load() > 0; }
++  void SendRelease();
++
++private:
++  const std::weak_ptr<CWaylandTaskQueue> m_tasks;
++  const uint32_t m_width;
++  const uint32_t m_height;
++  const uint32_t m_format;
++  const uint64_t m_modifier;
++  std::array<DmaBufPlane, MAX_PLANES> m_planes;
++  const unsigned int m_planeCount;
++  wl_resource* m_resource{nullptr};
++  bool m_current{false};
++  std::atomic<int> m_locks{0};
++};
++
++} // namespace WAYLANDHOST
++} // namespace KODI
+--- a/xbmc/platform/linux/waylandhost/WaylandHost.cpp
++++ b/xbmc/platform/linux/waylandhost/WaylandHost.cpp
+@@ -8,6 +8,8 @@
+ 
+ #include "WaylandHost.h"
+ 
++#include "WaylandBuffer.h"
++#include "WaylandSurface.h"
+ #include "utils/log.h"
+ 
+ #include "platform/posix/utils/Descriptors.h"
+@@ -23,6 +25,7 @@
+ #include <drm_fourcc.h>
+ #include <fcntl.h>
+ #include <poll.h>
++#include <presentation-time-server-protocol.h>
+ #include <sys/eventfd.h>
+ #include <sys/mman.h>
+ #include <sys/socket.h>
+@@ -32,6 +35,7 @@
+ #include <unistd.h>
+ #include <wayland-server-core.h>
+ #include <wayland-server-protocol.h>
++#include <xdg-shell-server-protocol.h>
+ #include <xkbcommon/xkbcommon.h>
+ 
+ extern char** environ;
+@@ -41,7 +45,10 @@ using namespace KODI::WAYLANDHOST;
+ namespace
+ {
+ 
++constexpr uint32_t COMPOSITOR_VERSION = 5;
+ constexpr uint32_t OUTPUT_VERSION = 2;
++constexpr uint32_t XDG_WM_BASE_VERSION = 1;
++constexpr uint32_t PRESENTATION_VERSION = 1;
+ // a client blocked in teardown, e.g. on a stale network mount, is killed after this
+ constexpr std::chrono::seconds CLIENT_EXIT_TIMEOUT{25};
+ 
+@@ -55,6 +62,297 @@ struct FormatTableEntry
+   uint64_t modifier;
+ };
+ 
++timespec Now()
++{
++  timespec now{};
++  clock_gettime(CLOCK_MONOTONIC, &now);
++  return now;
++}
++
++uint32_t Milliseconds(const timespec& now)
++{
++  return static_cast<uint32_t>(now.tv_sec * 1000 + now.tv_nsec / 1000000);
++}
++
++CWaylandHost& HostOf(wl_resource* resource)
++{
++  return *static_cast<CWaylandHost*>(wl_resource_get_user_data(resource));
++}
++
++CWaylandSurface* SurfaceOf(wl_resource* resource)
++{
++  return static_cast<CWaylandSurface*>(wl_resource_get_user_data(resource));
++}
++
++void DestroyResource(wl_client*, wl_resource* resource)
++{
++  wl_resource_destroy(resource);
++}
++
++void Ignore(wl_client*, wl_resource*)
++{
++}
++
++void Ignore(wl_client*, wl_resource*, uint32_t)
++{
++}
++
++void Ignore(wl_client*, wl_resource*, int32_t)
++{
++}
++
++void Ignore(wl_client*, wl_resource*, int32_t, int32_t)
++{
++}
++
++void Ignore(wl_client*, wl_resource*, wl_resource*)
++{
++}
++
++void Ignore(wl_client*, wl_resource*, const char*)
++{
++}
++
++void Ignore(wl_client*, wl_resource*, int32_t, int32_t, int32_t, int32_t)
++{
++}
++
++void Ignore(wl_client*, wl_resource*, wl_resource*, uint32_t)
++{
++}
++
++void Ignore(wl_client*, wl_resource*, wl_resource*, uint32_t, uint32_t)
++{
++}
++
++void Ignore(wl_client*, wl_resource*, wl_resource*, uint32_t, int32_t, int32_t)
++{
++}
++
++// wl_surface
++
++void SurfaceAttach(wl_client*, wl_resource* resource, wl_resource* buffer, int32_t, int32_t)
++{
++  if (auto* surface = SurfaceOf(resource))
++    surface->Attach(buffer);
++}
++
++void SurfaceFrame(wl_client* client, wl_resource* resource, uint32_t id)
++{
++  wl_resource* callback = wl_resource_create(client, &wl_callback_interface, 1, id);
++  if (!callback)
++  {
++    wl_client_post_no_memory(client);
++    return;
++  }
++
++  if (auto* surface = SurfaceOf(resource))
++    surface->Frame(callback);
++  else
++    wl_resource_destroy(callback);
++}
++
++void SurfaceCommit(wl_client*, wl_resource* resource)
++{
++  if (auto* surface = SurfaceOf(resource))
++    surface->Commit();
++}
++
++// filled by name: newer protocol headers add requests above the version advertised
++constexpr struct wl_surface_interface SURFACE_IMPL = []
++{
++  struct wl_surface_interface impl = {};
++  impl.destroy = DestroyResource;
++  impl.attach = SurfaceAttach;
++  impl.damage = Ignore;
++  impl.frame = SurfaceFrame;
++  impl.set_opaque_region = Ignore;
++  impl.set_input_region = Ignore;
++  impl.commit = SurfaceCommit;
++  impl.set_buffer_transform = Ignore;
++  impl.set_buffer_scale = Ignore;
++  impl.damage_buffer = Ignore;
++  impl.offset = Ignore;
++  return impl;
++}();
++
++void SurfaceResourceDestroyed(wl_resource* resource)
++{
++  auto* surface = SurfaceOf(resource);
++  if (!surface)
++    return;
++
++  surface->OnResourceDestroyed();
++  delete surface;
++}
++
++const struct wl_region_interface REGION_IMPL = {
++    DestroyResource,
++    Ignore,
++    Ignore,
++};
++
++// wl_compositor
++
++void CompositorCreateSurface(wl_client* client, wl_resource* resource, uint32_t id)
++{
++  wl_resource* surfaceResource =
++      wl_resource_create(client, &wl_surface_interface, wl_resource_get_version(resource), id);
++  if (!surfaceResource)
++  {
++    wl_client_post_no_memory(client);
++    return;
++  }
++
++  auto* surface = new CWaylandSurface(HostOf(resource), surfaceResource);
++  wl_resource_set_implementation(surfaceResource, &SURFACE_IMPL, surface, SurfaceResourceDestroyed);
++}
++
++void CompositorCreateRegion(wl_client* client, wl_resource* resource, uint32_t id)
++{
++  wl_resource* region =
++      wl_resource_create(client, &wl_region_interface, wl_resource_get_version(resource), id);
++  if (!region)
++  {
++    wl_client_post_no_memory(client);
++    return;
++  }
++
++  wl_resource_set_implementation(region, &REGION_IMPL, nullptr, nullptr);
++}
++
++constexpr struct wl_compositor_interface COMPOSITOR_IMPL = []
++{
++  struct wl_compositor_interface impl = {};
++  impl.create_surface = CompositorCreateSurface;
++  impl.create_region = CompositorCreateRegion;
++  return impl;
++}();
++
++// xdg_wm_base
++
++const struct xdg_positioner_interface POSITIONER_IMPL = {
++    DestroyResource, Ignore, Ignore, Ignore, Ignore, Ignore, Ignore, Ignore, Ignore, Ignore,
++};
++
++const struct xdg_toplevel_interface TOPLEVEL_IMPL = {
++    DestroyResource, Ignore, Ignore, Ignore, Ignore, Ignore, Ignore,
++    Ignore,          Ignore, Ignore, Ignore, Ignore, Ignore, Ignore,
++};
++
++void ToplevelResourceDestroyed(wl_resource* resource)
++{
++  if (auto* surface = SurfaceOf(resource))
++    surface->SetXdgToplevel(nullptr);
++}
++
++void XdgSurfaceGetToplevel(wl_client* client, wl_resource* resource, uint32_t id)
++{
++  auto* surface = SurfaceOf(resource);
++  wl_resource* toplevel =
++      wl_resource_create(client, &xdg_toplevel_interface, wl_resource_get_version(resource), id);
++  if (!toplevel)
++  {
++    wl_client_post_no_memory(client);
++    return;
++  }
++
++  wl_resource_set_implementation(toplevel, &TOPLEVEL_IMPL, surface, ToplevelResourceDestroyed);
++  if (surface)
++    surface->SetXdgToplevel(toplevel);
++}
++
++void XdgSurfaceGetPopup(wl_client*, wl_resource* resource, uint32_t, wl_resource*, wl_resource*)
++{
++  wl_resource_post_error(resource, XDG_WM_BASE_ERROR_ROLE, "popups are not supported");
++}
++
++void XdgSurfaceAckConfigure(wl_client*, wl_resource* resource, uint32_t serial)
++{
++  if (auto* surface = SurfaceOf(resource))
++    surface->AckConfigure(serial);
++}
++
++const struct xdg_surface_interface XDG_SURFACE_IMPL = {
++    DestroyResource, XdgSurfaceGetToplevel, XdgSurfaceGetPopup, Ignore, XdgSurfaceAckConfigure,
++};
++
++void XdgSurfaceResourceDestroyed(wl_resource* resource)
++{
++  if (auto* surface = SurfaceOf(resource))
++    surface->SetXdgSurface(nullptr);
++}
++
++void WmBaseCreatePositioner(wl_client* client, wl_resource* resource, uint32_t id)
++{
++  wl_resource* positioner =
++      wl_resource_create(client, &xdg_positioner_interface, wl_resource_get_version(resource), id);
++  if (!positioner)
++  {
++    wl_client_post_no_memory(client);
++    return;
++  }
++
++  wl_resource_set_implementation(positioner, &POSITIONER_IMPL, nullptr, nullptr);
++}
++
++void WmBaseGetXdgSurface(wl_client* client,
++                         wl_resource* resource,
++                         uint32_t id,
++                         wl_resource* surfaceResource)
++{
++  auto* surface = SurfaceOf(surfaceResource);
++  wl_resource* xdgSurface =
++      wl_resource_create(client, &xdg_surface_interface, wl_resource_get_version(resource), id);
++  if (!xdgSurface)
++  {
++    wl_client_post_no_memory(client);
++    return;
++  }
++
++  wl_resource_set_implementation(xdgSurface, &XDG_SURFACE_IMPL, surface,
++                                 XdgSurfaceResourceDestroyed);
++  if (surface)
++    surface->SetXdgSurface(xdgSurface);
++}
++
++const struct xdg_wm_base_interface WM_BASE_IMPL = {
++    DestroyResource,
++    WmBaseCreatePositioner,
++    WmBaseGetXdgSurface,
++    Ignore,
++};
++
++// wp_presentation
++
++void PresentationFeedback(wl_client* client,
++                          wl_resource* resource,
++                          wl_resource* surfaceResource,
++                          uint32_t id)
++{
++  wl_resource* feedback = wl_resource_create(client, &wp_presentation_feedback_interface,
++                                             wl_resource_get_version(resource), id);
++  if (!feedback)
++  {
++    wl_client_post_no_memory(client);
++    return;
++  }
++
++  auto* surface = SurfaceOf(surfaceResource);
++  if (surface)
++    surface->AddPresentationFeedback(feedback);
++  else
++  {
++    wp_presentation_feedback_send_discarded(feedback);
++    wl_resource_destroy(feedback);
++  }
++}
++
++const struct wp_presentation_interface PRESENTATION_IMPL = {
++    DestroyResource,
++    PresentationFeedback,
++};
++
+ wl_resource* BindGlobal(wl_client* client,
+                         const wl_interface& interface,
+                         uint32_t version,
+@@ -194,6 +492,16 @@ void CWaylandHost::TerminateClients()
+   Post([this]() { DoTerminateClients(); });
+ }
+ 
++void CWaylandHost::FrameDone()
++{
++  Post([this]() { DoFrameDone(); });
++}
++
++uint32_t CWaylandHost::NextSerial()
++{
++  return ++m_serial;
++}
++
+ void CWaylandHost::Process()
+ {
+   while (!m_bStop)
+@@ -279,8 +587,17 @@ int CWaylandHost::SealedMemfd(const char
+ 
+ bool CWaylandHost::CreateGlobals()
+ {
++  if (wl_display_init_shm(m_display) != 0)
++    return false;
++
++  m_globals.push_back(wl_global_create(m_display, &wl_compositor_interface, COMPOSITOR_VERSION,
++                                       this, BindCompositor));
+   m_globals.push_back(
+       wl_global_create(m_display, &wl_output_interface, OUTPUT_VERSION, this, BindOutput));
++  m_globals.push_back(wl_global_create(m_display, &xdg_wm_base_interface, XDG_WM_BASE_VERSION, this,
++                                       BindXdgWmBase));
++  m_globals.push_back(wl_global_create(m_display, &wp_presentation_interface, PRESENTATION_VERSION,
++                                       this, BindPresentation));
+ 
+   return std::all_of(m_globals.begin(), m_globals.end(), [](wl_global* g) { return g; });
+ }
+@@ -515,6 +832,12 @@ int CWaylandHost::OnExitTimeout(void* da
+   return 0;
+ }
+ 
++void CWaylandHost::BindCompositor(wl_client* client, void* data, uint32_t version, uint32_t id)
++{
++  BindGlobal(client, wl_compositor_interface, version, COMPOSITOR_VERSION, id, &COMPOSITOR_IMPL,
++             data);
++}
++
+ void CWaylandHost::BindOutput(wl_client* client, void* data, uint32_t version, uint32_t id)
+ {
+   auto* host = static_cast<CWaylandHost*>(data);
+@@ -564,5 +887,61 @@ void CWaylandHost::DoSetOutputMode(int32
+   m_config.refreshMilliHz = refreshMilliHz;
+   for (wl_resource* output : m_outputs)
+     SendOutputMode(output);
++  for (CWaylandSurface* surface : m_surfaces)
++    surface->SendConfigure(width, height);
+   wl_display_flush_clients(m_display);
+ }
++
++void CWaylandHost::BindXdgWmBase(wl_client* client, void* data, uint32_t version, uint32_t id)
++{
++  BindGlobal(client, xdg_wm_base_interface, version, XDG_WM_BASE_VERSION, id, &WM_BASE_IMPL, data);
++}
++
++void CWaylandHost::BindPresentation(wl_client* client, void* data, uint32_t version, uint32_t id)
++{
++  wl_resource* resource = BindGlobal(client, wp_presentation_interface, version,
++                                     PRESENTATION_VERSION, id, &PRESENTATION_IMPL, data);
++  if (resource)
++    wp_presentation_send_clock_id(resource, CLOCK_MONOTONIC);
++}
++
++void CWaylandHost::OnSurfaceCreated(CWaylandSurface* surface)
++{
++  m_surfaces.push_back(surface);
++}
++
++void CWaylandHost::OnSurfaceDestroyed(CWaylandSurface* surface)
++{
++  m_surfaces.remove(surface);
++}
++
++void CWaylandHost::OnSurfaceMapped(CWaylandSurface& surface)
++{
++  m_observer.OnSurfaceMapped(surface);
++}
++
++void CWaylandHost::OnSurfaceUnmapped(CWaylandSurface& surface)
++{
++  m_observer.OnSurfaceUnmapped(surface);
++}
++
++void CWaylandHost::OnSurfaceReleased(CWaylandSurface& surface)
++{
++  m_observer.OnSurfaceDestroyed(surface);
++}
++
++void CWaylandHost::OnSurfaceFrame(CWaylandSurface& surface, std::shared_ptr<CWaylandBuffer> buffer)
++{
++  m_observer.OnSurfaceFrame(surface, std::move(buffer));
++}
++
++void CWaylandHost::DoFrameDone()
++{
++  const timespec now = Now();
++  const uint32_t time = Milliseconds(now);
++  const uint32_t refreshNs = m_config.refreshMilliHz > 0
++                                 ? static_cast<uint32_t>(1000000000000ULL / m_config.refreshMilliHz)
++                                 : 0;
++  for (CWaylandSurface* surface : m_surfaces)
++    surface->FrameDone(time, now, refreshNs);
++}
+--- a/xbmc/platform/linux/waylandhost/WaylandHost.h
++++ b/xbmc/platform/linux/waylandhost/WaylandHost.h
+@@ -37,6 +37,9 @@ namespace KODI
+ namespace WAYLANDHOST
+ {
+ 
++class CWaylandBuffer;
++class CWaylandSurface;
++
+ /*!
+  * \brief Receives what the clients do. All methods run on the host thread.
+  */
+@@ -45,6 +48,16 @@ class IWaylandHostObserver
+ public:
+   virtual ~IWaylandHostObserver() = default;
+ 
++  virtual void OnSurfaceMapped(CWaylandSurface& surface) = 0;
++  virtual void OnSurfaceUnmapped(CWaylandSurface& surface) = 0;
++  virtual void OnSurfaceDestroyed(CWaylandSurface& surface) = 0;
++
++  /*!
++   * \brief The surface shows new content; the buffer is locked for the
++   * observer, which unlocks it when it no longer needs the pixels
++   */
++  virtual void OnSurfaceFrame(CWaylandSurface& surface, std::shared_ptr<CWaylandBuffer> buffer) = 0;
++
+   /*!
+    * \brief A client ended, or could not be started (pid -1); status is -1
+    * when it is unknown
+@@ -132,10 +145,22 @@ public:
+    */
+   void SetOutputMode(int32_t width, int32_t height, int32_t refreshMilliHz);
+ 
++  /*!
++   * \brief A display refresh has passed; any thread
++   */
++  void FrameDone();
++
+   // host thread only
+   wl_display* GetDisplay() const { return m_display; }
+   const WaylandHostConfig& GetConfig() const { return m_config; }
+   const std::shared_ptr<CWaylandTaskQueue>& GetTaskQueue() const { return m_tasks; }
++  uint32_t NextSerial();
++  void OnSurfaceCreated(CWaylandSurface* surface);
++  void OnSurfaceDestroyed(CWaylandSurface* surface);
++  void OnSurfaceMapped(CWaylandSurface& surface);
++  void OnSurfaceUnmapped(CWaylandSurface& surface);
++  void OnSurfaceReleased(CWaylandSurface& surface);
++  void OnSurfaceFrame(CWaylandSurface& surface, std::shared_ptr<CWaylandBuffer> buffer);
+ 
+ protected:
+   void Process() override;
+@@ -160,6 +185,7 @@ private:
+                      const std::map<std::string, std::string>& env);
+   void DoTerminateClients();
+   static void ReapClient(const Client& client);
++  void DoFrameDone();
+   void DoSetOutputMode(int32_t width, int32_t height, int32_t refreshMilliHz);
+   void SendOutputMode(wl_resource* output) const;
+   void OnClientExit(Client& client);
+@@ -169,8 +195,11 @@ private:
+   static int OnExitTimeout(void* data);
+ 
+   // globals
++  static void BindCompositor(wl_client* client, void* data, uint32_t version, uint32_t id);
+   static void BindOutput(wl_client* client, void* data, uint32_t version, uint32_t id);
+   static void OutputDestroyed(wl_resource* resource);
++  static void BindXdgWmBase(wl_client* client, void* data, uint32_t version, uint32_t id);
++  static void BindPresentation(wl_client* client, void* data, uint32_t version, uint32_t id);
+ 
+   IWaylandHostObserver& m_observer;
+   // changed only on the host thread
+@@ -185,6 +214,7 @@ private:
+   const std::shared_ptr<CWaylandTaskQueue> m_tasks{std::make_shared<CWaylandTaskQueue>()};
+ 
+   std::list<Client> m_clients;
++  std::list<CWaylandSurface*> m_surfaces;
+   std::list<wl_resource*> m_outputs;
+ 
+   xkb_context* m_xkbContext{nullptr};
+@@ -196,6 +226,8 @@ private:
+   int m_formatTableFd{-1};
+   size_t m_formatTableSize{0};
+   dev_t m_renderDevice{0};
++
++  uint32_t m_serial{0};
+ };
+ 
+ } // namespace WAYLANDHOST
+--- /dev/null
++++ b/xbmc/platform/linux/waylandhost/WaylandSurface.cpp
+@@ -0,0 +1,245 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "WaylandSurface.h"
++
++#include "WaylandBuffer.h"
++#include "WaylandHost.h"
++#include "utils/log.h"
++
++#include <presentation-time-server-protocol.h>
++#include <wayland-server-core.h>
++#include <wayland-server-protocol.h>
++#include <xdg-shell-server-protocol.h>
++
++using namespace KODI::WAYLANDHOST;
++
++namespace
++{
++
++// the client may destroy these on its own, on disconnect even before the surface
++void FrameResourceDestroyed(wl_resource* resource)
++{
++  if (auto* surface = static_cast<CWaylandSurface*>(wl_resource_get_user_data(resource)))
++    surface->Forget(resource);
++}
++
++// destroyed by the surface: detached first, so their destructor leaves it alone
++void FrameResourcesDestroy(std::list<wl_resource*>& resources)
++{
++  for (wl_resource* resource : resources)
++  {
++    wl_resource_set_user_data(resource, nullptr);
++    wl_resource_destroy(resource);
++  }
++  resources.clear();
++}
++
++} // unnamed namespace
++
++CWaylandSurface::CWaylandSurface(CWaylandHost& host, wl_resource* resource)
++  : m_host(host),
++    m_resource(resource)
++{
++  m_host.OnSurfaceCreated(this);
++}
++
++CWaylandSurface::~CWaylandSurface()
++{
++  // forgotten before unmapping: a destroyed surface is sent no leave events
++  m_host.OnSurfaceDestroyed(this);
++  Unmap();
++  m_host.OnSurfaceReleased(*this);
++
++  if (m_xdgToplevel)
++    wl_resource_set_user_data(m_xdgToplevel, nullptr);
++  if (m_xdgSurface)
++    wl_resource_set_user_data(m_xdgSurface, nullptr);
++
++  if (m_current)
++  {
++    m_current->SetCurrent(false);
++    m_current->SendRelease();
++  }
++
++  FrameResourcesDestroy(m_pendingCallbacks);
++  FrameResourcesDestroy(m_frameCallbacks);
++  for (wl_resource* feedback : m_presentationFeedback)
++    wp_presentation_feedback_send_discarded(feedback);
++  FrameResourcesDestroy(m_presentationFeedback);
++}
++
++void CWaylandSurface::Attach(wl_resource* buffer)
++{
++  m_pendingAttach = true;
++  m_pending.reset();
++  m_pendingDetach = (buffer == nullptr);
++  if (!buffer)
++    return;
++
++  if (wl_shm_buffer_get(buffer))
++  {
++    // only dmabuf content reaches the screen; give shm buffers straight back
++    wl_buffer_send_release(buffer);
++    m_pendingDetach = true;
++    return;
++  }
++
++  auto* holder = static_cast<std::shared_ptr<CWaylandBuffer>*>(wl_resource_get_user_data(buffer));
++  if (holder)
++    m_pending = *holder;
++}
++
++void CWaylandSurface::Frame(wl_resource* callback)
++{
++  wl_resource_set_implementation(callback, nullptr, this, FrameResourceDestroyed);
++  m_pendingCallbacks.push_back(callback);
++}
++
++void CWaylandSurface::Commit()
++{
++  bool newContent = false;
++
++  if (m_pendingAttach)
++  {
++    std::shared_ptr<CWaylandBuffer> previous = std::move(m_current);
++    m_current = std::move(m_pending);
++    m_pendingAttach = false;
++    m_pendingDetach = false;
++
++    if (m_current)
++    {
++      m_current->SetCurrent(true);
++      newContent = true;
++    }
++    if (previous && previous != m_current)
++    {
++      previous->SetCurrent(false);
++      previous->SendRelease();
++    }
++  }
++
++  m_frameCallbacks.splice(m_frameCallbacks.end(), m_pendingCallbacks);
++
++  if (m_xdgToplevel && !m_configured)
++    SendConfigure(m_host.GetConfig().width, m_host.GetConfig().height);
++
++  if (!m_current)
++  {
++    Unmap();
++    return;
++  }
++
++  if (!m_mapped && m_xdgToplevel && m_acked)
++    Map();
++
++  if (m_mapped && newContent)
++  {
++    m_current->Lock();
++    m_host.OnSurfaceFrame(*this, m_current);
++  }
++}
++
++void CWaylandSurface::OnResourceDestroyed()
++{
++  m_resource = nullptr;
++}
++
++void CWaylandSurface::SetXdgSurface(wl_resource* resource)
++{
++  m_xdgSurface = resource;
++  if (resource)
++    return;
++
++  // the toplevel may outlive its xdg_surface and must not reach this surface
++  if (m_xdgToplevel)
++    wl_resource_set_user_data(m_xdgToplevel, nullptr);
++  SetXdgToplevel(nullptr);
++}
++
++void CWaylandSurface::SetXdgToplevel(wl_resource* resource)
++{
++  m_xdgToplevel = resource;
++  if (resource)
++    return;
++
++  Unmap();
++  m_configured = false;
++  m_acked = false;
++}
++
++void CWaylandSurface::AckConfigure(uint32_t serial)
++{
++  if (serial == m_configureSerial)
++    m_acked = true;
++}
++
++void CWaylandSurface::SendConfigure(int32_t width, int32_t height)
++{
++  if (!m_xdgSurface || !m_xdgToplevel)
++    return;
++
++  wl_array states;
++  wl_array_init(&states);
++  auto* state = static_cast<uint32_t*>(wl_array_add(&states, 2 * sizeof(uint32_t)));
++  state[0] = XDG_TOPLEVEL_STATE_FULLSCREEN;
++  state[1] = XDG_TOPLEVEL_STATE_ACTIVATED;
++  xdg_toplevel_send_configure(m_xdgToplevel, width, height, &states);
++  wl_array_release(&states);
++
++  m_configureSerial = m_host.NextSerial();
++  m_configured = true;
++  m_acked = false;
++  xdg_surface_send_configure(m_xdgSurface, m_configureSerial);
++}
++
++void CWaylandSurface::AddPresentationFeedback(wl_resource* feedback)
++{
++  wl_resource_set_implementation(feedback, nullptr, this, FrameResourceDestroyed);
++  m_presentationFeedback.push_back(feedback);
++}
++
++void CWaylandSurface::Forget(wl_resource* resource)
++{
++  m_pendingCallbacks.remove(resource);
++  m_frameCallbacks.remove(resource);
++  m_presentationFeedback.remove(resource);
++}
++
++void CWaylandSurface::FrameDone(uint32_t timeMs, const timespec& presented, uint32_t refreshNs)
++{
++  for (wl_resource* callback : m_frameCallbacks)
++    wl_callback_send_done(callback, timeMs);
++  FrameResourcesDestroy(m_frameCallbacks);
++
++  const auto seconds = static_cast<uint64_t>(presented.tv_sec);
++  for (wl_resource* feedback : m_presentationFeedback)
++  {
++    wp_presentation_feedback_send_presented(
++        feedback, static_cast<uint32_t>(seconds >> 32), static_cast<uint32_t>(seconds),
++        static_cast<uint32_t>(presented.tv_nsec), refreshNs, 0, 0,
++        WP_PRESENTATION_FEEDBACK_KIND_VSYNC | WP_PRESENTATION_FEEDBACK_KIND_HW_CLOCK);
++  }
++  FrameResourcesDestroy(m_presentationFeedback);
++}
++
++void CWaylandSurface::Map()
++{
++  m_mapped = true;
++  CLog::Log(LOGDEBUG, "CWaylandSurface::{}: surface mapped", __FUNCTION__);
++  m_host.OnSurfaceMapped(*this);
++}
++
++void CWaylandSurface::Unmap()
++{
++  if (!m_mapped)
++    return;
++
++  m_mapped = false;
++  m_host.OnSurfaceUnmapped(*this);
++}
+--- /dev/null
++++ b/xbmc/platform/linux/waylandhost/WaylandSurface.h
+@@ -0,0 +1,97 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <cstdint>
++#include <ctime>
++#include <list>
++#include <memory>
++
++struct wl_resource;
++
++namespace KODI
++{
++namespace WAYLANDHOST
++{
++
++class CWaylandBuffer;
++class CWaylandHost;
++
++/*!
++ * \brief A client's wl_surface together with its xdg-shell toplevel role.
++ *
++ * Every method runs on the host thread. The surface is mapped once the
++ * client has acknowledged the fullscreen configure and committed a buffer.
++ */
++class CWaylandSurface
++{
++public:
++  CWaylandSurface(CWaylandHost& host, wl_resource* resource);
++  ~CWaylandSurface();
++
++  CWaylandSurface(const CWaylandSurface&) = delete;
++  CWaylandSurface& operator=(const CWaylandSurface&) = delete;
++
++  wl_resource* GetResource() const { return m_resource; }
++  wl_resource* GetToplevel() const { return m_xdgToplevel; }
++  bool IsMapped() const { return m_mapped; }
++  std::shared_ptr<CWaylandBuffer> GetCurrentBuffer() const { return m_current; }
++
++  // wl_surface requests
++  void Attach(wl_resource* buffer);
++  void Frame(wl_resource* callback);
++  void Commit();
++  void OnResourceDestroyed();
++
++  // xdg_surface and xdg_toplevel
++  void SetXdgSurface(wl_resource* resource);
++  void SetXdgToplevel(wl_resource* resource);
++  void AckConfigure(uint32_t serial);
++  void SendConfigure(int32_t width, int32_t height);
++
++  // wp_presentation
++  void AddPresentationFeedback(wl_resource* feedback);
++
++  /*!
++   * \brief A frame callback or presentation feedback is gone
++   */
++  void Forget(wl_resource* resource);
++
++  /*!
++   * \brief The last committed content has been shown: complete the frame
++   * callbacks and presentation feedback the client asked for
++   */
++  void FrameDone(uint32_t timeMs, const timespec& presented, uint32_t refreshNs);
++
++private:
++  void Map();
++  void Unmap();
++
++  CWaylandHost& m_host;
++  wl_resource* m_resource;
++  wl_resource* m_xdgSurface{nullptr};
++  wl_resource* m_xdgToplevel{nullptr};
++
++  std::shared_ptr<CWaylandBuffer> m_pending;
++  bool m_pendingAttach{false};
++  bool m_pendingDetach{false};
++  std::list<wl_resource*> m_pendingCallbacks;
++
++  std::shared_ptr<CWaylandBuffer> m_current;
++  std::list<wl_resource*> m_frameCallbacks;
++  std::list<wl_resource*> m_presentationFeedback;
++
++  uint32_t m_configureSerial{0};
++  bool m_configured{false};
++  bool m_acked{false};
++  bool m_mapped{false};
++};
++
++} // namespace WAYLANDHOST
++} // namespace KODI

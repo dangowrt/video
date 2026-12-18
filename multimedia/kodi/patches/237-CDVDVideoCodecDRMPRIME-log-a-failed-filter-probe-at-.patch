@@ -1,0 +1,34 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Daniel Golle <daniel@makrotopia.org>
+Date: Fri, 11 Dec 2026 22:27:41 +0000
+Subject: [PATCH] CDVDVideoCodecDRMPRIME: log a failed filter probe at debug
+ level
+
+FilterTest() test-opens every deinterlace filter of libavfilter once
+per codec open to learn whether one works on this device. On a board
+without a V4L2 M2M deinterlacer, deinterlace_v4l2m2m finds no device
+and avfilter_graph_config() returns EINVAL, which FilterOpen() reports
+at LOGERROR on every playback start although it is the expected answer
+of the probe.
+
+Report that failure at LOGDEBUG when FilterOpen() is called as a test.
+Opening the filter chain for playback keeps LOGERROR.
+
+Signed-off-by: Daniel Golle <daniel@makrotopia.org>
+---
+ .../VideoPlayer/DVDCodecs/Video/DVDVideoCodecDRMPRIME.cpp     | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecDRMPRIME.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecDRMPRIME.cpp
+@@ -937,8 +937,8 @@ bool CDVDVideoCodecDRMPRIME::FilterOpen(
+   {
+     char err[AV_ERROR_MAX_STRING_SIZE] = {};
+     av_strerror(result, err, AV_ERROR_MAX_STRING_SIZE);
+-    CLog::Log(LOGERROR, "CDVDVideoCodecDRMPRIME::FilterOpen - avfilter_graph_config:  {} ({})",
+-              err, result);
++    CLog::Log(test ? LOGDEBUG : LOGERROR,
++              "CDVDVideoCodecDRMPRIME::FilterOpen - avfilter_graph_config:  {} ({})", err, result);
+     FilterClose();
+     return false;
+   }

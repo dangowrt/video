@@ -1,0 +1,64 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Daniel Golle <daniel@makrotopia.org>
+Date: Sat, 12 Dec 2026 16:36:11 +0000
+Subject: [PATCH] [VideoPlayer] DRMPRIME: move the plane with the render area
+
+While the renderer shows the same buffer again, for example while
+paused, the video plane keeps the destination of the last new picture:
+the layer bridge re-adds only FB_ID and CRTC_ID. A render area changed
+by zoom, vertical shift or video calibration reaches the plane only
+with the next picture.
+
+Pass the renderer's plane destination to UpdateVideoPlane() and add the
+full set of plane properties with it on every pass, as for a new
+picture. A request the kernel did not take is thereby repeated with the
+next pass.
+
+Signed-off-by: Daniel Golle <daniel@makrotopia.org>
+---
+ .../VideoRenderers/HwDecRender/RendererDRMPRIME.cpp            | 2 +-
+ .../VideoRenderers/HwDecRender/VideoLayerBridgeDRMPRIME.cpp    | 3 ++-
+ .../VideoRenderers/HwDecRender/VideoLayerBridgeDRMPRIME.h      | 2 +-
+ 3 files changed, 4 insertions(+), 3 deletions(-)
+
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIME.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIME.cpp
+@@ -246,7 +246,7 @@ void CRendererDRMPRIME::RenderUpdate(
+ {
+   if (m_iLastRenderBuffer == index && m_videoLayerBridge)
+   {
+-    m_videoLayerBridge->UpdateVideoPlane();
++    m_videoLayerBridge->UpdateVideoPlane(m_planeDestRect);
+     m_planeRefused = m_videoLayerBridge->Refuses(m_sourceWidth, m_sourceHeight);
+     return;
+   }
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/VideoLayerBridgeDRMPRIME.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/VideoLayerBridgeDRMPRIME.cpp
+@@ -227,7 +227,7 @@ void CVideoLayerBridgeDRMPRIME::SetVideo
+   AddPlaneProperties(plane);
+ }
+ 
+-void CVideoLayerBridgeDRMPRIME::UpdateVideoPlane()
++void CVideoLayerBridgeDRMPRIME::UpdateVideoPlane(const CRect& destRect)
+ {
+   if (!m_buffer || !m_fb_id)
+     return;
+@@ -236,6 +236,7 @@ void CVideoLayerBridgeDRMPRIME::UpdateVi
+   if (!plane)
+     return;
+ 
++  m_destRect = destRect;
+   AddPlaneProperties(plane);
+ }
+ 
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/VideoLayerBridgeDRMPRIME.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/VideoLayerBridgeDRMPRIME.h
+@@ -44,7 +44,7 @@ public:
+ 
+   virtual void Configure(CVideoBufferDRMPRIME* buffer);
+   virtual void SetVideoPlane(CVideoBufferDRMPRIME* buffer, const CRect& destRect);
+-  virtual void UpdateVideoPlane();
++  virtual void UpdateVideoPlane(const CRect& destRect);
+ 
+   //! \brief Whether the video plane refused to show pictures of this size
+   bool Refuses(uint32_t width, uint32_t height) const;

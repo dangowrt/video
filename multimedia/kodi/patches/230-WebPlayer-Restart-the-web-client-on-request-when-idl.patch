@@ -1,0 +1,126 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Daniel Golle <daniel@makrotopia.org>
+Date: Thu, 10 Dec 2026 16:37:48 +0000
+Subject: [PATCH] [WebPlayer] Restart the web client on request when idle
+
+A web client whose files a package upgrade replaced on disk keeps
+running the old binary until it is restarted. RequestClientRestart()
+lets a platform integration, such as a hook of the package manager, ask
+for that restart with a reason that is logged. A client that is ready
+and shows no view restarts at once through RestartClient(), so the
+respawn in OnClientExited() brings a preloaded client back; a client
+that is starting or shows a view restarts once it is ready and its view
+is released. A client that is down or already restarting starts from
+the new files in any case, and a pending request ends with the next
+client that is spawned.
+
+Signed-off-by: Daniel Golle <daniel@makrotopia.org>
+---
+ xbmc/cores/WebPlayer/WebClientManager.cpp | 34 +++++++++++++++++++++--
+ xbmc/cores/WebPlayer/WebClientManager.h   |  8 ++++++
+ 2 files changed, 39 insertions(+), 3 deletions(-)
+
+--- a/xbmc/cores/WebPlayer/WebClientManager.cpp
++++ b/xbmc/cores/WebPlayer/WebClientManager.cpp
+@@ -500,6 +500,7 @@ void CWebClientManager::Stop()
+   m_state = State::ABSENT;
+   m_restarting = false;
+   m_restartWhenIdle = false;
++  m_restartRequest.reset();
+   m_wantPending = false;
+   m_views.clear();
+   m_closing.clear();
+@@ -625,6 +626,7 @@ void CWebClientManager::RestartClient(st
+   CLog::Log(LOGINFO, "CWebClientManager::{}: restarting the web client for {}", __FUNCTION__,
+             reason);
+   m_restartWhenIdle = false;
++  m_restartRequest.reset();
+   m_restarting = true;
+   m_host->StopEngine();
+ }
+@@ -639,6 +641,7 @@ void CWebClientManager::Spawn()
+   const std::string command = settings->GetString(CSettings::SETTING_WEB_CLIENTCOMMAND);
+   CLog::Log(LOGINFO, "CWebClientManager::{}: starting {}", __FUNCTION__, command);
+   m_state = State::STARTING;
++  m_restartRequest.reset();
+   const std::string cdm = CdmDirectory();
+   m_clientCdm = CdmIn(cdm);
+   m_host->StartEngine(cdm, Uplinks());
+@@ -767,11 +770,15 @@ void CWebClientManager::ReleaseView(IWeb
+ // m_lock held
+ bool CWebClientManager::RestartIfDue()
+ {
+-  if (!m_host || m_state != State::READY || m_observer || !m_restartWhenIdle ||
+-      !m_host->EngineOutdated())
++  if (!m_host || m_state != State::READY || m_observer)
+     return false;
+ 
+-  RestartClient("the video setting");
++  if (m_restartRequest)
++    RestartClient(*std::exchange(m_restartRequest, std::nullopt));
++  else if (m_restartWhenIdle && m_host->EngineOutdated())
++    RestartClient("the video setting");
++  else
++    return false;
+   return true;
+ }
+ 
+@@ -1041,6 +1048,27 @@ void CWebClientManager::UseCdm()
+     RestartClient("the Widevine CDM");
+ }
+ 
++void CWebClientManager::RequestClientRestart(std::string_view reason)
++{
++  std::unique_lock lock(m_lock);
++  // a client not running starts from the files as they are then
++  if (!m_host || m_restarting || (m_state != State::READY && m_state != State::STARTING))
++    return;
++
++  if (m_state == State::READY && !m_observer)
++  {
++    RestartClient(reason);
++    return;
++  }
++
++  if (m_restartRequest)
++    return;
++
++  CLog::Log(LOGINFO, "CWebClientManager::{}: the web client restarts for {} once it is idle",
++            __FUNCTION__, reason);
++  m_restartRequest.emplace(reason);
++}
++
+ // m_lock held
+ void CWebClientManager::SendSoftwareVideoDecoding(const std::string& profile)
+ {
+--- a/xbmc/cores/WebPlayer/WebClientManager.h
++++ b/xbmc/cores/WebPlayer/WebClientManager.h
+@@ -20,6 +20,7 @@
+ 
+ #include <map>
+ #include <memory>
++#include <optional>
+ #include <set>
+ #include <string>
+ #include <string_view>
+@@ -161,6 +162,12 @@ public:
+   void UseCdm();
+ 
+   /*!
++   * \brief Restart a running client whose files on disk were replaced, once
++   * no view is in use
++   */
++  void RequestClientRestart(std::string_view reason);
++
++  /*!
+    * \brief Send the frames of pages' video to the observer, none with nullptr
+    */
+   void SetVideoObserver(IWebVideoObserver* observer);
+@@ -305,6 +312,7 @@ private:
+   State m_state{State::ABSENT};
+   bool m_restarting{false};
+   bool m_restartWhenIdle{false};
++  std::optional<std::string> m_restartRequest;
+   // the directory the running client loads its Widevine CDM from, if any
+   std::string m_clientCdm;
+   IWebViewObserver* m_observer{nullptr};

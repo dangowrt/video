@@ -1,0 +1,149 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Daniel Golle <daniel@makrotopia.org>
+Date: Thu, 5 Nov 2026 23:25:35 +0000
+Subject: [PATCH] [GBM] List the formats the video planes scan out
+
+GetVideoFormats() lists the format and modifier pairs of every plane
+FindVideoAndGuiPlane() can take as the video plane: each plane that
+another plane fitting the GUI can be stacked above. That includes the
+plane the GUI is on where another plane can take the GUI, as on an
+Allwinner DE33 mixer, whose only YUV plane is listed first and carries
+the GUI until the first video starts. Both functions take their planes
+from GetPlanePairs(), so the list and the plane choice at playback
+agree.
+
+A plane contributes the pairs it reports in IN_FORMATS, or each of its
+formats in the linear layout for a plane without that property. The
+YUV formats come before the RGB formats and the linear layout comes
+first within each, so that a caller taking only the first entries
+still gets every YUV layout a plane shows.
+
+Signed-off-by: Daniel Golle <daniel@makrotopia.org>
+---
+ xbmc/windowing/gbm/drm/DRMPlane.cpp | 23 ++++++++++++++++
+ xbmc/windowing/gbm/drm/DRMPlane.h   |  5 ++++
+ xbmc/windowing/gbm/drm/DRMUtils.cpp | 42 +++++++++++++++++++++++++++++
+ xbmc/windowing/gbm/drm/DRMUtils.h   |  2 ++
+ 4 files changed, 72 insertions(+)
+
+--- a/xbmc/windowing/gbm/drm/DRMPlane.cpp
++++ b/xbmc/windowing/gbm/drm/DRMPlane.cpp
+@@ -14,9 +14,27 @@
+ #include "utils/log.h"
+ 
+ #include <algorithm>
++#include <array>
+ 
+ using namespace KODI::WINDOWING::GBM;
+ 
++namespace
++{
++
++constexpr std::array YuvFormats = {
++    DRM_FORMAT_YUYV,   DRM_FORMAT_YVYU,     DRM_FORMAT_UYVY,        DRM_FORMAT_VYUY,
++    DRM_FORMAT_AYUV,   DRM_FORMAT_XYUV8888, DRM_FORMAT_VUY888,      DRM_FORMAT_VUY101010,
++    DRM_FORMAT_Y210,   DRM_FORMAT_Y212,     DRM_FORMAT_Y216,        DRM_FORMAT_Y410,
++    DRM_FORMAT_Y412,   DRM_FORMAT_Y416,     DRM_FORMAT_YUV420_8BIT, DRM_FORMAT_YUV420_10BIT,
++    DRM_FORMAT_NV12,   DRM_FORMAT_NV21,     DRM_FORMAT_NV16,        DRM_FORMAT_NV61,
++    DRM_FORMAT_NV24,   DRM_FORMAT_NV42,     DRM_FORMAT_NV15,        DRM_FORMAT_NV20,
++    DRM_FORMAT_NV30,   DRM_FORMAT_P210,     DRM_FORMAT_P010,        DRM_FORMAT_P012,
++    DRM_FORMAT_P016,   DRM_FORMAT_P030,     DRM_FORMAT_Q410,        DRM_FORMAT_Q401,
++    DRM_FORMAT_YUV410, DRM_FORMAT_YVU410,   DRM_FORMAT_YUV411,      DRM_FORMAT_YVU411,
++    DRM_FORMAT_YUV420, DRM_FORMAT_YVU420,   DRM_FORMAT_YUV422,      DRM_FORMAT_YVU422,
++    DRM_FORMAT_YUV444, DRM_FORMAT_YVU444};
++}
++
+ CDRMPlane::CDRMPlane(int fd, uint32_t plane) : CDRMObject(fd), m_plane(drmModeGetPlane(m_fd, plane))
+ {
+   if (!m_plane)
+@@ -77,6 +95,11 @@ bool CDRMPlane::SupportsFormatAndModifie
+   return true;
+ }
+ 
++bool CDRMPlane::IsYUV(uint32_t format)
++{
++  return std::ranges::find(YuvFormats, format) != YuvFormats.end();
++}
++
+ void CDRMPlane::FindModifiers()
+ {
+   uint64_t blob_id = GetPropertyValue("IN_FORMATS").value_or(0);
+--- a/xbmc/windowing/gbm/drm/DRMPlane.h
++++ b/xbmc/windowing/gbm/drm/DRMPlane.h
+@@ -49,9 +49,14 @@ public:
+   void SetModifier(const uint64_t newModifier) { m_modifier = newModifier; }
+   uint64_t GetModifier() const { return m_modifier; }
+   std::vector<uint64_t>& GetModifiersForFormat(uint32_t format) { return m_modifiers_map[format]; }
++  std::vector<uint32_t> GetFormats() const
++  {
++    return {m_plane->formats, m_plane->formats + m_plane->count_formats};
++  }
+ 
+   bool SupportsFormat(uint32_t format);
+   bool SupportsFormatAndModifier(uint32_t format, uint64_t modifier);
++  static bool IsYUV(uint32_t format);
+   bool Check(
+       uint64_t w, uint64_t h, uint32_t format, uint64_t modifier, CDRMCrtc* crtc, PlaneType type);
+   //! \brief The zpos of this plane, at the level in levels when it has one there
+--- a/xbmc/windowing/gbm/drm/DRMUtils.cpp
++++ b/xbmc/windowing/gbm/drm/DRMUtils.cpp
+@@ -407,6 +407,48 @@ bool CDRMUtils::FindVideoAndGuiPlane(uin
+   return false;
+ }
+ 
++std::vector<std::pair<uint32_t, uint64_t>> CDRMUtils::GetVideoFormats()
++{
++  std::vector<std::pair<uint32_t, uint64_t>> formats;
++  const auto add = [&formats](uint32_t format, uint64_t modifier)
++  {
++    if (std::ranges::find(formats, std::make_pair(format, modifier)) == formats.end())
++      formats.emplace_back(format, modifier);
++  };
++
++  const std::vector<PlanePair> pairs = GetPlanePairs();
++  std::vector<CDRMPlane*> planes;
++  for (auto& plane : m_planes)
++  {
++    if (std::ranges::find(pairs, plane.get(), &PlanePair::video) != pairs.end())
++      planes.emplace_back(plane.get());
++  }
++
++  // a plane without IN_FORMATS scans out each of its formats in the linear layout only
++  const auto modifiers = [](CDRMPlane* plane, uint32_t format)
++  {
++    if (!plane->SupportsProperty("IN_FORMATS"))
++      return std::vector<uint64_t>{DRM_FORMAT_MOD_LINEAR};
++    return plane->GetModifiersForFormat(format);
++  };
++
++  for (auto* plane : planes)
++  {
++    for (uint32_t format : plane->GetFormats())
++    {
++      for (uint64_t modifier : modifiers(plane, format))
++        add(format, modifier);
++    }
++  }
++
++  // YUV before RGB and the linear layout first within each, so that a client
++  // taking only so many entries still gets every YUV layout a plane shows
++  const auto order = [](const std::pair<uint32_t, uint64_t>& entry)
++  { return std::make_pair(!CDRMPlane::IsYUV(entry.first), entry.second != DRM_FORMAT_MOD_LINEAR); };
++  std::ranges::stable_sort(formats, {}, order);
++  return formats;
++}
++
+ void CDRMUtils::PrintDrmDeviceInfo(drmDevicePtr device)
+ {
+   std::string message;
+--- a/xbmc/windowing/gbm/drm/DRMUtils.h
++++ b/xbmc/windowing/gbm/drm/DRMUtils.h
+@@ -76,6 +76,8 @@ public:
+   // FindGuiPlane never releases a D2P video plane reservation; a caller that
+   // means "video is over" states it here before revalidating the gui plane.
+   void ReleaseVideoPlane() { m_video_plane = nullptr; }
++  //! \brief The formats and modifiers of the planes FindVideoAndGuiPlane() can take for video
++  std::vector<std::pair<uint32_t, uint64_t>> GetVideoFormats();
+   bool HasQuirk(int quirk) const { return m_drm_quirks & quirk; }
+ 
+   std::vector<std::string> GetConnectedConnectorNames();

@@ -1,0 +1,1540 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Daniel Golle <daniel@makrotopia.org>
+Date: Tue, 3 Nov 2026 17:07:21 +0000
+Subject: [PATCH] WebPlayer: keep the shared content filter lists up to date
+
+Web apps may ask by name for maintained ad and tracker lists such as
+EasyList. system/contentfilterlists.xml names the lists and their URLs,
+the advanced settings add or replace lists under
+<webapps><contentfilterlists>, and CWebFilterLists stores them in the
+profile and hands them to the web client. The lists enabled web apps
+name are fetched in the background when Kodi starts, and those of a web
+app installed or enabled later when that happens. Each list is checked
+again when the interval of its "! Expires:" header has passed on the
+uptime clock, or every GENERATION_CHECK_INTERVAL, six hours, without
+one; a fetch that fails is retried when the system clock is set.
+
+A web app opens only with its lists: while one is fetched or prepared a
+progress dialog keeps the user waiting, and a list that cannot be had
+keeps the app from opening, with a notification.
+
+Signed-off-by: Daniel Golle <daniel@makrotopia.org>
+---
+ addons/kodi.webapp/webapp.xsd                 |  10 +-
+ .../resources/strings.po                      |  20 +-
+ cmake/installdata/common/common.txt           |   1 +
+ system/contentfilterlists.xml                 |   9 +
+ xbmc/cores/WebPlayer/CMakeLists.txt           |   2 +
+ xbmc/cores/WebPlayer/IWebHost.h               |   9 +
+ xbmc/cores/WebPlayer/WebClientManager.cpp     | 114 +++-
+ xbmc/cores/WebPlayer/WebClientManager.h       |  28 +
+ xbmc/cores/WebPlayer/WebFilterLists.cpp       | 521 ++++++++++++++++++
+ xbmc/cores/WebPlayer/WebFilterLists.h         | 156 ++++++
+ xbmc/cores/WebPlayer/WebPlayer.cpp            | 133 ++++-
+ xbmc/cores/WebPlayer/WebPlayer.h              |   5 +
+ xbmc/cores/WebPlayer/test/CMakeLists.txt      |   1 +
+ .../WebPlayer/test/TestWebClientManager.cpp   |   2 +
+ .../WebPlayer/test/TestWebFilterLists.cpp     |  77 +++
+ .../WebPlayer/wayland/WebHostWayland.cpp      |  15 +
+ xbmc/cores/WebPlayer/wayland/WebHostWayland.h |   3 +
+ xbmc/settings/AdvancedSettings.cpp            |  19 +
+ xbmc/settings/AdvancedSettings.h              |   3 +
+ 19 files changed, 1121 insertions(+), 7 deletions(-)
+ create mode 100644 system/contentfilterlists.xml
+ create mode 100644 xbmc/cores/WebPlayer/WebFilterLists.cpp
+ create mode 100644 xbmc/cores/WebPlayer/WebFilterLists.h
+ create mode 100644 xbmc/cores/WebPlayer/test/TestWebFilterLists.cpp
+
+--- a/addons/kodi.webapp/webapp.xsd
++++ b/addons/kodi.webapp/webapp.xsd
+@@ -23,7 +23,15 @@
+           </xs:complexType>
+         </xs:element>
+         <xs:element name="userscript" type="xs:string"/>
+-        <xs:element name="contentfilter" type="xs:string"/>
++        <xs:element name="contentfilter">
++          <xs:complexType>
++            <xs:simpleContent>
++              <xs:extension base="xs:string">
++                <xs:attribute name="list" type="xs:string"/>
++              </xs:extension>
++            </xs:simpleContent>
++          </xs:complexType>
++        </xs:element>
+         <xs:element name="viewport">
+           <xs:complexType>
+             <xs:attribute name="width" type="xs:nonNegativeInteger" use="required"/>
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -25958,7 +25958,25 @@ msgctxt "#40250"
+ msgid "Keep the files web apps download in Kodi's profile, so that apps start faster on a slow connection after a restart. Off caches them in memory only, which spares the storage the writes."
+ msgstr ""
+ 
+-#empty strings from id 40251 to 40273
++#. Progress text while a web app waits for a content filter list to download
++#: xbmc/cores/WebPlayer/WebPlayer.cpp
++msgctxt "#40251"
++msgid "Fetching the content filter list {0:s}"
++msgstr ""
++
++#. Progress text while the web client prepares a content filter list
++#: xbmc/cores/WebPlayer/WebPlayer.cpp
++msgctxt "#40252"
++msgid "Preparing the content filter list {0:s}"
++msgstr ""
++
++#. Notification text when a web app cannot open without a content filter list
++#: xbmc/cores/WebPlayer/WebClientManager.cpp
++msgctxt "#40253"
++msgid "The content filter list {0:s} is not available."
++msgstr ""
++
++#empty strings from id 40254 to 40273
+ 
+ #. Notification text when the web client could not be started
+ #: xbmc/cores/WebPlayer/WebClientManager.cpp
+--- a/cmake/installdata/common/common.txt
++++ b/cmake/installdata/common/common.txt
+@@ -1,6 +1,7 @@
+ media/*
+ sounds/*
+ system/addon-manifest.xml
++system/contentfilterlists.xml
+ system/colors.xml
+ system/dialogcolors.xml
+ system/keyboardlayouts/*
+--- /dev/null
++++ b/system/contentfilterlists.xml
+@@ -0,0 +1,9 @@
++<?xml version="1.0" encoding="UTF-8"?>
++<!-- Content filter lists a web app may ask for by name. Kodi keeps the lists
++     its installed web apps name up to date. <webapps><contentfilterlists> in
++     advancedsettings.xml adds lists or replaces them by name with the same
++     list elements; an empty URL drops a list. -->
++<contentfilterlists>
++  <list name="easylist">https://easylist.to/easylist/easylist.txt</list>
++  <list name="easyprivacy">https://easylist.to/easylist/easyprivacy.txt</list>
++</contentfilterlists>
+--- a/xbmc/cores/WebPlayer/CMakeLists.txt
++++ b/xbmc/cores/WebPlayer/CMakeLists.txt
+@@ -4,6 +4,7 @@ if(TARGET ${APP_NAME_LC}::WaylandServer)
+               GUIWindowFullScreenWeb.cpp
+               WebAudioSink.cpp
+               WebClientManager.cpp
++              WebFilterLists.cpp
+               WebPlayer.cpp)
+ 
+   set(HEADERS GUIDialogWebKeyboard.h
+@@ -13,6 +14,7 @@ if(TARGET ${APP_NAME_LC}::WaylandServer)
+               WebApp.h
+               WebAudioSink.h
+               WebClientManager.h
++              WebFilterLists.h
+               WebPlayer.h
+               WebPlayerDefs.h)
+ 
+--- a/xbmc/cores/WebPlayer/IWebHost.h
++++ b/xbmc/cores/WebPlayer/IWebHost.h
+@@ -125,6 +125,8 @@ public:
+                                 bool audio,
+                                 bool paused) = 0;
+ 
++  virtual void OnFilterListPrepared(const std::string& name, bool prepared) = 0;
++
+   virtual void OnTextInputEnabled(const TextInputState& state) = 0;
+   virtual void OnTextInputUpdated(const TextInputState& state) = 0;
+   virtual void OnTextInputDisabled() = 0;
+@@ -259,6 +261,13 @@ public:
+   virtual bool AddContentFilter(const std::string& profile,
+                                 const std::string& name,
+                                 const std::string& path) = 0;
++  virtual void AddContentFilterList(const std::string& profile, const std::string& name) = 0;
++
++  /*!
++   * \brief Keep a shared content filter list, in Adblock Plus syntax, for the
++   * engine; an empty path drops the list
++   */
++  virtual void SetContentFilterList(const std::string& name, const std::string& path) = 0;
+   virtual void SetLayoutDirection(bool rightToLeft) = 0;
+ 
+   virtual void LoadUrl(const std::string& profile, const std::string& url) = 0;
+--- a/xbmc/cores/WebPlayer/WebClientManager.cpp
++++ b/xbmc/cores/WebPlayer/WebClientManager.cpp
+@@ -16,6 +16,7 @@
+ #include "WebApp.h"
+ #include "WebPlayerDefs.h"
+ #include "addons/Addon.h"
++#include "addons/AddonEvents.h"
+ #include "addons/AddonManager.h"
+ #include "addons/LanguageResource.h"
+ #include "addons/addoninfo/AddonType.h"
+@@ -47,6 +48,7 @@
+ #include <cstdlib>
+ #include <limits>
+ #include <mutex>
++#include <typeinfo>
+ #include <utility>
+ 
+ #include <unistd.h>
+@@ -122,6 +124,45 @@ bool IsWebApp(const std::string& profile
+                                                 ADDON::OnlyEnabled::CHOICE_YES);
+ }
+ 
++const ADDON::CAddonType* WebAppType(const std::shared_ptr<ADDON::CAddon>& webapp)
++{
++  return webapp ? webapp->Type(ADDON::AddonType::WEBAPP) : nullptr;
++}
++
++void AddFilterListsOf(const ADDON::AddonPtr& addon, std::set<std::string>& lists)
++{
++  const ADDON::CAddonType* type = WebAppType(std::dynamic_pointer_cast<ADDON::CAddon>(addon));
++  if (!type)
++    return;
++
++  for (const auto& [element, values] : type->GetValues())
++  {
++    const std::string list = values.GetValue("contentfilter@list").asString();
++    if (element == "contentfilter" && !list.empty())
++      lists.insert(list);
++  }
++}
++
++std::set<std::string> FilterListsOfEnabledWebApps()
++{
++  std::set<std::string> lists;
++  ADDON::VECADDONS addons;
++  CServiceBroker::GetAddonMgr().GetAddons(addons, ADDON::AddonType::WEBAPP);
++  for (const auto& addon : addons)
++    AddFilterListsOf(addon, lists);
++  return lists;
++}
++
++std::set<std::string> FilterListsOfWebApp(const std::string& id)
++{
++  std::set<std::string> lists;
++  ADDON::AddonPtr addon;
++  if (CServiceBroker::GetAddonMgr().GetAddon(id, addon, ADDON::AddonType::WEBAPP,
++                                             ADDON::OnlyEnabled::CHOICE_YES))
++    AddFilterListsOf(addon, lists);
++  return lists;
++}
++
+ // the command is run as execvpe() runs it: a name with a slash as a path,
+ // any other through PATH
+ bool ClientCommandExists(const std::string& command)
+@@ -179,9 +220,16 @@ void CWebClientManager::Start()
+     return;
+ 
+   m_registered = true;
++  const std::set<std::string> lists = FilterListsOfEnabledWebApps();
+   std::unique_lock lock(m_lock);
+   m_host->SetLayoutDirection(g_langInfo.IsRightToLeft());
++
++  m_filterLists = std::make_unique<CWebFilterLists>(*m_host, m_filterListsChanged);
++  m_filterLists->Start(lists);
+   lock.unlock();
++  // a web app's lists are fetched when it is installed, not when it opens
++  CServiceBroker::GetAddonMgr().Events().Subscribe(this, [this](const ADDON::AddonEvent& event)
++                                                   { OnAddonEvent(event); });
+ 
+   CServiceBroker::GetWinSystem()->RegisterRenderLoop(this);
+   CServiceBroker::GetWinSystem()->Register(this);
+@@ -235,6 +283,7 @@ void CWebClientManager::Stop()
+   std::unique_lock lock(m_lock);
+   // other threads find no host from here on
+   std::unique_ptr<IWebHost> host = std::move(m_host);
++  std::unique_ptr<CWebFilterLists> filterLists = std::move(m_filterLists);
+   // a view that goes with the host is no loss to notify of
+   const std::string profile = m_observedProfile;
+   CObserverCall observer = ObserverLosingView(profile);
+@@ -246,10 +295,13 @@ void CWebClientManager::Stop()
+   {
+     if (const auto settingsComponent = CServiceBroker::GetSettingsComponent())
+       settingsComponent->GetSettings()->UnregisterCallback(this);
++    CServiceBroker::GetAddonMgr().Events().Unsubscribe(this);
+     CServiceBroker::GetWinSystem()->Unregister(this);
+     CServiceBroker::GetWinSystem()->UnregisterRenderLoop(this);
+     m_registered = false;
+   }
++  // destroyed while the host still runs: its fetch thread posts to the host
++  filterLists.reset();
+   host->Stop();
+   host.reset();
+   if (observer)
+@@ -265,6 +317,53 @@ void CWebClientManager::Stop()
+   m_observer = nullptr;
+ }
+ 
++void CWebClientManager::OnAddonEvent(const ADDON::AddonEvent& event)
++{
++  if (typeid(event) != typeid(ADDON::AddonEvents::ReInstalled) &&
++      typeid(event) != typeid(ADDON::AddonEvents::Enabled))
++    return;
++
++  const std::set<std::string> lists = FilterListsOfWebApp(event.addonId);
++  std::unique_lock lock(m_lock);
++  if (!m_filterLists)
++    return;
++  for (const auto& list : lists)
++    m_filterLists->Want(list);
++  if (m_state == State::ABSENT)
++    SpawnIfPreloaded();
++}
++
++std::set<std::string> CWebClientManager::WantFilterLists(const std::string& profile)
++{
++  const std::set<std::string> lists = FilterListsOfWebApp(profile);
++  std::unique_lock lock(m_lock);
++  if (m_filterLists)
++  {
++    for (const auto& list : lists)
++      m_filterLists->Want(list);
++  }
++  return lists;
++}
++
++CWebFilterLists::ListState CWebClientManager::FilterListState(const std::string& name) const
++{
++  std::unique_lock lock(m_lock);
++  return m_filterLists ? m_filterLists->State(name) : CWebFilterLists::ListState::UNKNOWN;
++}
++
++void CWebClientManager::NotifyFilterListMissing(const std::string& profile, const std::string& list)
++{
++  const auto& localizeStrings = CServiceBroker::GetResourcesComponent().GetLocalizeStrings();
++  NotifyOpenError(profile, StringUtils::Format(localizeStrings.Get(40253), list));
++}
++
++void CWebClientManager::OnFilterListPrepared(const std::string& name, bool prepared)
++{
++  std::unique_lock lock(m_lock);
++  if (m_filterLists)
++    m_filterLists->OnPrepared(name, prepared);
++}
++
+ bool CWebClientManager::ShowsVideoOnPlane() const
+ {
+   std::unique_lock lock(m_lock);
+@@ -584,6 +683,8 @@ void CWebClientManager::OnEngineExited(b
+   const bool starting = !started || m_state == State::STARTING;
+   m_views.clear();
+   m_closing.clear();
++  if (m_filterLists)
++    m_filterLists->ClientGone();
+   if (m_restarting)
+   {
+     m_restarting = false;
+@@ -646,7 +747,7 @@ bool CWebClientManager::ConfigureViewFro
+   const bool found = CServiceBroker::GetAddonMgr().GetAddon(
+       profile, addon, ADDON::AddonType::WEBAPP, ADDON::OnlyEnabled::CHOICE_YES);
+   const auto webapp = found ? std::dynamic_pointer_cast<ADDON::CAddon>(addon) : nullptr;
+-  const ADDON::CAddonType* type = webapp ? webapp->Type(ADDON::AddonType::WEBAPP) : nullptr;
++  const ADDON::CAddonType* type = WebAppType(webapp);
+   if (!type)
+   {
+     CLog::Log(LOGERROR, "CWebClientManager::{}: the web app {} is gone", __FUNCTION__, profile);
+@@ -670,8 +771,17 @@ bool CWebClientManager::ConfigureViewFro
+       continue;
+     }
+ 
++    const std::string list = values.GetValue("contentfilter@list").asString();
++    if (element == "contentfilter" && !list.empty())
++    {
++      if (m_filterLists)
++        m_filterLists->Want(list);
++      m_host->AddContentFilterList(profile, list);
++      continue;
++    }
++
+     const bool script = element == "userscript";
+-    if (!script && (element != "contentfilter" || !values.GetValue("contentfilter@list").empty()))
++    if (!script && element != "contentfilter")
+       continue;
+ 
+     const std::string file = values.GetValue(element).asString();
+--- a/xbmc/cores/WebPlayer/WebClientManager.h
++++ b/xbmc/cores/WebPlayer/WebClientManager.h
+@@ -9,18 +9,25 @@
+ #pragma once
+ 
+ #include "IWebHost.h"
++#include "WebFilterLists.h"
+ #include "application/IApplicationComponent.h"
+ #include "guilib/DispResource.h"
+ #include "jobs/Job.h"
+ #include "settings/lib/ISettingCallback.h"
+ #include "threads/Condition.h"
+ #include "threads/CriticalSection.h"
++#include "threads/Event.h"
+ 
+ #include <map>
+ #include <memory>
+ #include <set>
+ #include <string>
+ 
++namespace ADDON
++{
++struct AddonEvent;
++}
++
+ namespace KODI
+ {
+ namespace WEB
+@@ -144,6 +151,23 @@ public:
+    */
+   void SetVideoObserver(IWebVideoObserver* observer);
+ 
++  /*!
++   * \brief The shared content filter lists a web app uses, fetched now if
++   * they are not yet
++   */
++  std::set<std::string> WantFilterLists(const std::string& profile);
++  CWebFilterLists::ListState FilterListState(const std::string& name) const;
++
++  /*!
++   * \brief Set whenever a filter list's state changes
++   */
++  CEvent& FilterListsChanged() { return m_filterListsChanged; }
++
++  /*!
++   * \brief Tell the user that a web app cannot open without a filter list
++   */
++  void NotifyFilterListMissing(const std::string& profile, const std::string& list);
++
+   void LoadUrl(const std::string& profile, const std::string& url);
+   void Navigate(const std::string& profile, WebNavigation action);
+   void SetActive(const std::string& profile, bool active);
+@@ -189,6 +213,7 @@ public:
+                    const std::string& message) override;
+   void OnViewExit(const std::string& profile) override;
+   void OnViewMediaState(const std::string& profile, bool video, bool audio, bool paused) override;
++  void OnFilterListPrepared(const std::string& name, bool prepared) override;
+   void OnTextInputEnabled(const TextInputState& state) override;
+   void OnTextInputUpdated(const TextInputState& state) override;
+   void OnTextInputDisabled() override;
+@@ -218,6 +243,7 @@ private:
+     IWebViewObserver* m_observer;
+   };
+ 
++  void OnAddonEvent(const ADDON::AddonEvent& event);
+   void Spawn();
+   void SpawnIfPreloaded();
+   void RestartClientForVideo();
+@@ -244,6 +270,8 @@ private:
+ 
+   std::unique_ptr<IWebHost> m_host;
+   bool m_registered{false};
++  std::unique_ptr<CWebFilterLists> m_filterLists;
++  CEvent m_filterListsChanged;
+   mutable CCriticalSection m_lock;
+   State m_state{State::ABSENT};
+   bool m_restarting{false};
+--- /dev/null
++++ b/xbmc/cores/WebPlayer/WebFilterLists.cpp
+@@ -0,0 +1,521 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "WebFilterLists.h"
++
++#include "FileItem.h"
++#include "FileItemList.h"
++#include "IWebHost.h"
++#include "ServiceBroker.h"
++#include "URL.h"
++#include "WebPlayerDefs.h"
++#include "XBDateTime.h"
++#include "filesystem/CurlFile.h"
++#include "filesystem/Directory.h"
++#include "filesystem/File.h"
++#include "filesystem/SpecialProtocol.h"
++#include "settings/AdvancedSettings.h"
++#include "settings/SettingsComponent.h"
++#include "utils/StringUtils.h"
++#include "utils/URIUtils.h"
++#include "utils/XBMCTinyXML.h"
++#include "utils/XMLUtils.h"
++#include "utils/log.h"
++
++#include <chrono>
++#include <ctime>
++#include <limits>
++#include <mutex>
++#include <sstream>
++#include <vector>
++
++#include <poll.h>
++#include <sys/eventfd.h>
++#include <sys/timerfd.h>
++#include <unistd.h>
++
++using namespace KODI::WEB;
++
++namespace
++{
++
++constexpr const char* LIST_DIR = "special://profile/webdata/filterlists/";
++constexpr const char* DEFAULT_LISTS = "special://xbmc/system/contentfilterlists.xml";
++// how often a list that names no expiry is checked, and a failed fetch tried again
++constexpr std::chrono::seconds GENERATION_CHECK_INTERVAL = std::chrono::hours{6};
++
++struct timespec Boottime()
++{
++  struct timespec now{};
++  clock_gettime(CLOCK_BOOTTIME, &now);
++  return now;
++}
++
++struct timespec After(const struct timespec& now, int64_t seconds)
++{
++  struct timespec then = now;
++  then.tv_sec += seconds;
++  return then;
++}
++
++bool Before(const struct timespec& a, const struct timespec& b)
++{
++  return a.tv_sec < b.tv_sec || (a.tv_sec == b.tv_sec && a.tv_nsec < b.tv_nsec);
++}
++
++int64_t NextCheckSeconds(int64_t seconds)
++{
++  return seconds > 0 ? seconds : GENERATION_CHECK_INTERVAL.count();
++}
++
++std::map<std::string, std::string> DefaultLists()
++{
++  std::map<std::string, std::string> lists;
++  CXBMCTinyXML doc;
++  const TiXmlElement* root = doc.LoadFile(DEFAULT_LISTS) ? doc.RootElement() : nullptr;
++  if (!root || root->ValueStr() != "contentfilterlists")
++  {
++    CLog::Log(LOGERROR, "CWebFilterLists::{}: unable to load {}", __FUNCTION__, DEFAULT_LISTS);
++    return lists;
++  }
++
++  for (const TiXmlElement* list = root->FirstChildElement("list"); list;
++       list = list->NextSiblingElement("list"))
++  {
++    const TiXmlNode* url = list->FirstChild();
++    lists[XMLUtils::GetAttribute(list, "name")] = url ? url->ValueStr() : "";
++  }
++  return lists;
++}
++
++int HttpStatus(const CHttpHeader& header)
++{
++  const std::vector<std::string> fields = StringUtils::Split(header.GetProtoLine(), ' ');
++  return fields.size() > 1 ? std::atoi(fields[1].c_str()) : 0;
++}
++
++// the published generation of a list, as its ETag or else its Last-Modified date
++bool SameGeneration(const CHttpHeader& header, const std::string& etag, const std::string& modified)
++{
++  const std::string publishedEtag = header.GetValue("etag");
++  if (!publishedEtag.empty())
++    return publishedEtag == etag;
++  const std::string publishedModified = header.GetValue("last-modified");
++  return !publishedModified.empty() && publishedModified == modified;
++}
++
++bool WriteFile(const std::string& path, const std::string& data)
++{
++  const std::string temp = path + ".new";
++  XFILE::CFile file;
++  if (!file.OpenForWrite(temp, true))
++    return false;
++  const bool written = file.Write(data.data(), data.size()) == static_cast<ssize_t>(data.size());
++  file.Close();
++  return written && XFILE::CFile::Rename(temp, path);
++}
++
++} // unnamed namespace
++
++int64_t KODI::WEB::ListExpiresSeconds(const std::string& list)
++{
++  std::istringstream lines(list);
++  std::string line;
++  std::getline(lines, line);
++  if (!StringUtils::StartsWith(line, "["))
++    lines.seekg(0);
++  while (std::getline(lines, line) && StringUtils::StartsWith(line, "!"))
++  {
++    std::string field = line.substr(1);
++    StringUtils::Trim(field);
++    if (!StringUtils::StartsWithNoCase(field, "Expires:"))
++      continue;
++
++    const std::vector<std::string> words = StringUtils::Split(field.substr(8), ' ', 3);
++    std::vector<std::string> value;
++    for (const auto& word : words)
++      if (!word.empty())
++        value.push_back(word);
++    if (value.size() < 2)
++      return 0;
++
++    const int64_t count = std::atoll(value[0].c_str());
++    if (StringUtils::StartsWithNoCase(value[1], "day"))
++      return count * 24 * 60 * 60;
++    if (StringUtils::StartsWithNoCase(value[1], "hour"))
++      return count * 60 * 60;
++    return 0;
++  }
++  return 0;
++}
++
++int64_t KODI::WEB::ExpiresSecondsLeft(const std::string& publishedDate,
++                                      const std::string& fetchedDate,
++                                      const std::string& expires)
++{
++  // both times come from the server, as the local clock may not be set yet
++  const int64_t seconds = std::atoll(expires.c_str());
++  const CDateTime now = CDateTime::FromRFC1123DateTime(publishedDate);
++  const CDateTime then = CDateTime::FromRFC1123DateTime(fetchedDate);
++  if (seconds <= 0 || !now.IsValid() || !then.IsValid())
++    return 0;
++
++  return seconds - (now - then).GetSecondsTotal();
++}
++
++CWebFilterLists::CWebFilterLists(IWebHost& host, CEvent& changed)
++  : CThread("WebFilterLists"),
++    m_host(host),
++    m_changed(changed)
++{
++}
++
++CWebFilterLists::~CWebFilterLists()
++{
++  m_bStop = true;
++  Wake();
++  StopThread(true);
++  if (m_wakeFd >= 0)
++    close(m_wakeFd);
++  if (m_clockFd >= 0)
++    close(m_clockFd);
++  if (m_deadlineFd >= 0)
++    close(m_deadlineFd);
++}
++
++void CWebFilterLists::Start(const std::set<std::string>& used)
++{
++  std::map<std::string, std::string> lists = DefaultLists();
++  const auto advanced = CServiceBroker::GetSettingsComponent()->GetAdvancedSettings();
++  for (const auto& [name, url] : advanced->m_webFilterLists)
++    lists[name] = url;
++
++  for (const auto& [name, url] : lists)
++  {
++    if (!m_host.IsValidName(name))
++      CLog::Log(LOGWARNING, "CWebFilterLists::{}: \"{}\" cannot name a list", __FUNCTION__, name);
++    else if (!url.empty())
++      m_lists.emplace(name, url);
++  }
++
++  m_dir = CSpecialProtocol::TranslatePath(LIST_DIR);
++  XFILE::CDirectory::Create(m_dir);
++  RemoveUnconfigured();
++
++  m_wakeFd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
++  m_clockFd = timerfd_create(CLOCK_REALTIME, TFD_CLOEXEC | TFD_NONBLOCK);
++  m_deadlineFd = timerfd_create(CLOCK_BOOTTIME, TFD_CLOEXEC | TFD_NONBLOCK);
++  if (m_wakeFd < 0 || m_clockFd < 0 || m_deadlineFd < 0)
++  {
++    CLog::Log(LOGERROR, "CWebFilterLists::{}: no event descriptors, lists are not fetched",
++              __FUNCTION__);
++    return;
++  }
++
++  std::unique_lock lock(m_lock);
++  for (const auto& name : used)
++    Track(name);
++  if (m_wanted.empty())
++    return;
++  m_started = true;
++  Create();
++}
++
++void CWebFilterLists::RemoveUnconfigured()
++{
++  CFileItemList items;
++  XFILE::CDirectory::GetDirectory(m_dir, items, "", XFILE::DIR_FLAG_NO_FILE_DIRS);
++  for (const auto& item : items)
++  {
++    const std::string name = URIUtils::ReplaceExtension(URIUtils::GetFileName(item->GetPath()), "");
++    if (!m_lists.count(name))
++      XFILE::CFile::Delete(item->GetPath());
++  }
++}
++
++bool CWebFilterLists::Track(const std::string& name)
++{
++  if (!m_lists.count(name) || !m_wanted.insert(name).second)
++    return false;
++  m_pending.insert(name);
++  return true;
++}
++
++void CWebFilterLists::Want(const std::string& name)
++{
++  std::unique_lock lock(m_lock);
++  if (m_wakeFd < 0)
++    return;
++  if (!Track(name))
++  {
++    // a list not fetched yet is tried again as soon as a web app wants it
++    if (m_started && m_pending.count(name))
++    {
++      m_fetchFailed.erase(name);
++      Wake();
++    }
++    return;
++  }
++
++  if (m_started)
++  {
++    Wake();
++    return;
++  }
++  m_started = true;
++  Create();
++}
++
++void CWebFilterLists::Wake()
++{
++  if (m_wakeFd >= 0)
++    eventfd_write(m_wakeFd, 1);
++}
++
++void CWebFilterLists::ArmClockChange()
++{
++  struct itimerspec never = {};
++  never.it_value.tv_sec = std::numeric_limits<time_t>::max();
++  timerfd_settime(m_clockFd, TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET, &never, nullptr);
++}
++
++void CWebFilterLists::ArmDeadline()
++{
++  struct timespec deadline{};
++  deadline.tv_sec = std::numeric_limits<time_t>::max();
++  for (const auto& entry : m_deadlines)
++    if (Before(entry.second, deadline))
++      deadline = entry.second;
++
++  struct itimerspec spec{};
++  spec.it_value = deadline;
++  timerfd_settime(m_deadlineFd, TFD_TIMER_ABSTIME, &spec, nullptr);
++}
++
++CWebFilterLists::Wakeup CWebFilterLists::Wait(bool retry)
++{
++  struct pollfd fds[3] = {{m_wakeFd, POLLIN, 0}, {m_clockFd, POLLIN, 0}, {m_deadlineFd, POLLIN, 0}};
++  uint64_t count;
++
++  while (!m_bStop)
++  {
++    ArmClockChange();
++    ArmDeadline();
++    const int ready = poll(fds, 3, -1);
++    if (ready < 0 && errno != EINTR)
++      return Wakeup::STOP;
++
++    eventfd_t wakes = 0;
++    eventfd_read(m_wakeFd, &wakes);
++    if (wakes)
++      return Wakeup::WANTED;
++    if (read(m_clockFd, &count, sizeof(count)) < 0 && errno == ECANCELED && retry)
++    {
++      CLog::Log(LOGINFO, "CWebFilterLists::{}: the clock was set, retrying", __FUNCTION__);
++      return Wakeup::CLOCK;
++    }
++    if (read(m_deadlineFd, &count, sizeof(count)) >= 0)
++      return Wakeup::DUE;
++  }
++  return Wakeup::STOP;
++}
++
++void CWebFilterLists::Process()
++{
++  Wakeup wakeup = Wakeup::DUE;
++  while (wakeup != Wakeup::STOP && !m_bStop)
++    wakeup = Wait(!FetchAll());
++}
++
++bool CWebFilterLists::FetchAll()
++{
++  const struct timespec now = Boottime();
++  std::set<std::string> names;
++  std::unique_lock lock(m_lock);
++  for (const auto& name : m_wanted)
++  {
++    const auto due = m_deadlines.find(name);
++    if (m_pending.count(name) || due == m_deadlines.end() || Before(due->second, now))
++      names.insert(name);
++  }
++  lock.unlock();
++
++  bool fetched = true;
++  for (const auto& name : names)
++  {
++    if (m_bStop)
++      break;
++
++    const FetchResult result = Fetch(name, m_lists.at(name));
++    m_deadlines[name] = After(Boottime(), result.seconds);
++    lock.lock();
++    if (result.result == Result::FAILED)
++    {
++      fetched = false;
++      m_pending.insert(name);
++    }
++    else
++      m_pending.erase(name);
++    const bool hand = result.result == Result::UPDATED || !m_handed.count(name);
++    lock.unlock();
++
++    const bool stored = !hand || Hand(name);
++    lock.lock();
++    if (result.result == Result::FAILED && !stored)
++      m_fetchFailed.insert(name);
++    else
++      m_fetchFailed.erase(name);
++    lock.unlock();
++    m_changed.Set();
++  }
++  return fetched;
++}
++
++bool CWebFilterLists::Hand(const std::string& name)
++{
++  const std::string path = m_dir + name + ".txt";
++  if (!XFILE::CFile::Exists(path, false))
++    return false;
++
++  // the client applies the generation it prepared last until it has prepared
++  // this one; reset before it is sent, as the client's answer may come right after
++  std::unique_lock lock(m_lock);
++  m_handed.insert(name);
++  m_prepareFailed.erase(name);
++  lock.unlock();
++  m_host.SetContentFilterList(name, path);
++  return true;
++}
++
++CWebFilterLists::ListState CWebFilterLists::State(const std::string& name) const
++{
++  std::unique_lock lock(m_lock);
++  if (!m_lists.count(name))
++    return ListState::UNKNOWN;
++  if (m_prepared.count(name))
++    return ListState::PREPARED;
++  if (m_prepareFailed.count(name))
++    return ListState::PREPARE_FAILED;
++  if (m_handed.count(name))
++    return ListState::PREPARING;
++  if (m_fetchFailed.count(name))
++    return ListState::FETCH_FAILED;
++  return ListState::FETCHING;
++}
++
++void CWebFilterLists::OnPrepared(const std::string& name, bool prepared)
++{
++  std::unique_lock lock(m_lock);
++  if (prepared)
++  {
++    m_prepared.insert(name);
++    m_prepareFailed.erase(name);
++  }
++  else
++  {
++    m_prepareFailed.insert(name);
++    m_prepared.erase(name);
++  }
++  lock.unlock();
++  m_changed.Set();
++}
++
++void CWebFilterLists::ClientGone()
++{
++  std::unique_lock lock(m_lock);
++  m_prepared.clear();
++  m_prepareFailed.clear();
++  lock.unlock();
++  m_changed.Set();
++}
++
++CWebFilterLists::FetchResult CWebFilterLists::Fetch(const std::string& name, const std::string& url)
++{
++  const std::string path = m_dir + name + ".txt";
++  const std::string metaPath = m_dir + name + ".meta";
++  XFILE::CCurlFile http;
++
++  int64_t stored = 0;
++  std::vector<std::string> meta;
++  std::vector<uint8_t> metaData;
++  if (XFILE::CFile().LoadFile(metaPath, metaData) > 0)
++    meta = StringUtils::Split(std::string(metaData.begin(), metaData.end()), '\n');
++  if (meta.size() >= 3 && meta[0] == url && XFILE::CFile::Exists(path, false))
++  {
++    CHttpHeader published;
++    if (XFILE::CCurlFile::GetHttpHeader(CURL(url), published))
++    {
++      stored = meta.size() >= 5 ? std::atoll(meta[4].c_str()) : 0;
++      if (SameGeneration(published, meta[1], meta[2]))
++      {
++        CLog::Log(LOGINFO, "CWebFilterLists::{}: {} is unchanged", __FUNCTION__, name);
++        return {Result::UNCHANGED, NextCheckSeconds(stored)};
++      }
++      if (stored > 0)
++      {
++        const int64_t left = ExpiresSecondsLeft(published.GetValue("date"), meta[3], meta[4]);
++        if (left > 0)
++        {
++          CLog::Log(LOGINFO, "CWebFilterLists::{}: {} has not expired", __FUNCTION__, name);
++          return {Result::UNCHANGED, left};
++        }
++      }
++    }
++
++    if (!meta[1].empty())
++      http.SetRequestHeader("If-None-Match", meta[1]);
++    if (!meta[2].empty())
++      http.SetRequestHeader("If-Modified-Since", meta[2]);
++  }
++
++  // a range request makes a server answer 206 rather than 200 or 304
++  if (!http.Open(CURL(url + "|seekable=0")))
++  {
++    CLog::Log(LOGWARNING, "CWebFilterLists::{}: {} cannot be fetched from {}", __FUNCTION__, name,
++              UrlForLog(url));
++    return {Result::FAILED, GENERATION_CHECK_INTERVAL.count()};
++  }
++
++  const int status = HttpStatus(http.GetHttpHeader());
++  if (status == 304)
++  {
++    CLog::Log(LOGINFO, "CWebFilterLists::{}: {} is unchanged", __FUNCTION__, name);
++    return {Result::UNCHANGED, NextCheckSeconds(stored)};
++  }
++
++  std::string list;
++  char buffer[65536];
++  ssize_t read;
++  while ((read = http.Read(buffer, sizeof(buffer))) > 0)
++    list.append(buffer, read);
++  const std::string etag = http.GetHttpHeader().GetValue("etag");
++  const std::string modified = http.GetHttpHeader().GetValue("last-modified");
++  const std::string fetched = http.GetHttpHeader().GetValue("date");
++  http.Close();
++
++  if (status != 200 || read < 0 || list.empty())
++  {
++    CLog::Log(LOGWARNING,
++              "CWebFilterLists::{}: {}: HTTP status {}, {} bytes, keeping what is stored",
++              __FUNCTION__, name, status, list.size());
++    return {Result::FAILED, GENERATION_CHECK_INTERVAL.count()};
++  }
++
++  const int64_t period = ListExpiresSeconds(list);
++  const std::string saved = StringUtils::Join(
++      std::vector<std::string>{url, etag, modified, fetched, std::to_string(period), ""}, "\n");
++  if (!WriteFile(path, list) || !WriteFile(metaPath, saved))
++  {
++    CLog::Log(LOGERROR, "CWebFilterLists::{}: {} cannot be stored in {}", __FUNCTION__, name,
++              m_dir);
++    return {Result::FAILED, GENERATION_CHECK_INTERVAL.count()};
++  }
++
++  CLog::Log(LOGINFO, "CWebFilterLists::{}: {} updated, {} bytes", __FUNCTION__, name, list.size());
++  return {Result::UPDATED, NextCheckSeconds(period)};
++}
+--- /dev/null
++++ b/xbmc/cores/WebPlayer/WebFilterLists.h
+@@ -0,0 +1,156 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "threads/CriticalSection.h"
++#include "threads/Event.h"
++#include "threads/Thread.h"
++
++#include <cstdint>
++#include <ctime>
++#include <map>
++#include <set>
++#include <string>
++
++namespace KODI
++{
++namespace WEB
++{
++
++class IWebHost;
++
++/*!
++ * \brief The seconds a list says it stays valid for, from its "! Expires:"
++ * line, which names days or hours; 0 when it names no usable period
++ */
++int64_t ListExpiresSeconds(const std::string& list);
++
++/*!
++ * \brief The seconds left before a stored list copy expires, measured
++ * between the server's Date headers; 0 or less when it has expired or no
++ * usable expiry is known
++ */
++int64_t ExpiresSecondsLeft(const std::string& publishedDate,
++                           const std::string& fetchedDate,
++                           const std::string& expires);
++
++/*!
++ * \brief Keeps the shared content filter lists named in
++ * system/contentfilterlists.xml and the advanced settings
++ * in the profile and hands them to the web client. The lists installed web
++ * apps name are fetched in the background when Kodi starts, a list named
++ * later when a web app first asks for it. Each list is checked again when
++ * its stored copy is older than the period its "Expires" line states,
++ * measured between the server's Date headers; a list without a usable
++ * period, or whose fetch failed, is checked again every six hours. A HEAD
++ * request compares the published ETag or Last-Modified date with the stored
++ * one, and a newer list is fetched. The client is handed each list once a
++ * run, and again when its content changes; a failed fetch is retried early
++ * when the system clock is set.
++ */
++class CWebFilterLists : private CThread
++{
++public:
++  enum class ListState
++  {
++    UNKNOWN,
++    FETCHING,
++    FETCH_FAILED,
++    PREPARING,
++    PREPARED,
++    PREPARE_FAILED,
++  };
++
++  /*!
++   * \brief changed is set whenever a list's state changes
++   */
++  CWebFilterLists(IWebHost& host, CEvent& changed);
++  ~CWebFilterLists() override;
++
++  void Start(const std::set<std::string>& used);
++
++  /*!
++   * \brief A web app asks for a list; one not yet known is fetched; any thread
++   */
++  void Want(const std::string& name);
++
++  /*!
++   * \brief How far a list is on its way to the web client; any thread
++   */
++  ListState State(const std::string& name) const;
++
++  /*!
++   * \brief The web client has prepared a list, or cannot
++   */
++  void OnPrepared(const std::string& name, bool prepared);
++
++  /*!
++   * \brief The web client is gone; the next one prepares the lists again
++   */
++  void ClientGone();
++
++protected:
++  void Process() override;
++
++private:
++  enum class Wakeup
++  {
++    STOP,
++    DUE,
++    WANTED,
++    CLOCK,
++  };
++
++  enum class Result
++  {
++    FAILED,
++    UNCHANGED,
++    UPDATED,
++  };
++
++  /*!
++   * \brief The result of a fetch and the seconds until the list is checked
++   * next
++   */
++  struct FetchResult
++  {
++    Result result{Result::FAILED};
++    int64_t seconds{0};
++  };
++
++  void RemoveUnconfigured();
++  bool Track(const std::string& name);
++  bool FetchAll();
++  FetchResult Fetch(const std::string& name, const std::string& url);
++  bool Hand(const std::string& name);
++  void ArmClockChange();
++  void ArmDeadline();
++  Wakeup Wait(bool retry);
++  void Wake();
++
++  IWebHost& m_host;
++  CEvent& m_changed;
++  std::map<std::string, std::string> m_lists;
++  std::string m_dir;
++  int m_wakeFd{-1};
++  int m_clockFd{-1};
++  int m_deadlineFd{-1};
++  mutable CCriticalSection m_lock;
++  std::set<std::string> m_wanted;
++  std::set<std::string> m_pending;
++  std::set<std::string> m_handed;
++  std::set<std::string> m_fetchFailed;
++  std::set<std::string> m_prepared;
++  std::set<std::string> m_prepareFailed;
++  std::map<std::string, struct timespec> m_deadlines;
++  bool m_started{false};
++};
++
++} // namespace WEB
++} // namespace KODI
+--- a/xbmc/cores/WebPlayer/WebPlayer.cpp
++++ b/xbmc/cores/WebPlayer/WebPlayer.cpp
+@@ -18,6 +18,7 @@
+ #include "cores/VideoPlayer/Interface/TimingConstants.h"
+ #include "cores/VideoPlayer/Process/ProcessInfo.h"
+ #include "cores/VideoPlayer/VideoRenderers/DebugInfo.h"
++#include "dialogs/GUIDialogProgress.h"
+ #include "guilib/GUIComponent.h"
+ #include "guilib/GUIWindowManager.h"
+ #include "guilib/WindowIDs.h"
+@@ -31,6 +32,10 @@
+ #include "rendering/capture/CapturePixels.h"
+ #include "rendering/capture/CaptureRequest.h"
+ #include "rendering/capture/CaptureService.h"
++#include "resources/LocalizeStrings.h"
++#include "resources/ResourcesComponent.h"
++#include "utils/StringUtils.h"
++#include "utils/Variant.h"
+ #include "utils/log.h"
+ #include "windowing/GraphicContext.h"
+ #include "windowing/WinSystem.h"
+@@ -161,6 +166,40 @@ bool IsSelectKey(const CKey& key)
+   }
+ }
+ 
++// the shared list a web app still waits for, and the message telling why, or
++// one it cannot have
++struct FilterListWait
++{
++  std::string list;
++  uint32_t message{0};
++  bool failed{false};
++};
++
++FilterListWait NextFilterListWait(const CWebClientManager& manager,
++                                  const std::set<std::string>& lists)
++{
++  FilterListWait wait;
++  for (const auto& list : lists)
++  {
++    switch (manager.FilterListState(list))
++    {
++      case CWebFilterLists::ListState::PREPARED:
++        break;
++      case CWebFilterLists::ListState::FETCHING:
++        // "Fetching the content filter list {0:s}"
++        return {list, 40251, false};
++      case CWebFilterLists::ListState::PREPARING:
++        // "Preparing the content filter list {0:s}"
++        if (wait.list.empty())
++          wait = {list, 40252, false};
++        break;
++      default:
++        return {list, 0, true};
++    }
++  }
++  return wait;
++}
++
+ } // unnamed namespace
+ 
+ CWebPlayer::CWebPlayer(IPlayerCallback& callback)
+@@ -180,6 +219,11 @@ bool CWebPlayer::OpenFile(const CFileIte
+ {
+   CloseFile();
+ 
++  std::unique_lock playLock(m_playLock);
++  if (m_opening)
++    return false;
++  playLock.unlock();
++
+   m_manager = CServiceBroker::GetAppComponents().GetComponent<CWebClientManager>();
+   if (!m_manager || !m_manager->IsEnabled())
+   {
+@@ -216,12 +260,13 @@ bool CWebPlayer::OpenFile(const CFileIte
+   m_clock.Discontinuity(0.0);
+   m_renderManager.PreInit();
+ 
+-  std::unique_lock playLock(m_playLock);
++  playLock.lock();
+   m_opening = true;
+   m_openFailed = false;
++  m_closedWhileOpening = false;
+   playLock.unlock();
+ 
+-  if (!m_manager->RequestView(m_profile, *this))
++  if (!m_manager->RequestView(m_profile, *this) || !AwaitFilterLists())
+   {
+     playLock.lock();
+     m_opening = false;
+@@ -272,6 +317,18 @@ bool CWebPlayer::CloseFile(bool reopen)
+   if (!m_manager)
+     return true;
+ 
++  // the dialogs OpenFile() waits in run other playback requests; it then ends itself
++  std::unique_lock playLock(m_playLock);
++  if (m_opening)
++  {
++    m_openFailed = true;
++    m_closedWhileOpening = true;
++    EndFilterListWait();
++    return true;
++  }
++  const bool closedWhileOpening = std::exchange(m_closedWhileOpening, false);
++  playLock.unlock();
++
+   // before m_manager goes: the touch input thread reaches the client through it
+   CGenericTouchInputHandler::GetInstance().UnregisterEventHandler(this);
+   m_touchInput = false;
+@@ -304,7 +361,9 @@ bool CWebPlayer::CloseFile(bool reopen)
+   m_renderManager.SetPictureGeometry(0, 0);
+   m_bridge.reset();
+   m_host = nullptr;
+-  CServiceBroker::GetDataCacheCore().Reset();
++  // by now the cache may serve the player that took over
++  if (!closedWhileOpening)
++    CServiceBroker::GetDataCacheCore().Reset();
+ 
+   if (wasPlaying)
+     m_callback.OnPlayBackStopped();
+@@ -1016,12 +1075,80 @@ bool CWebPlayer::ConfigureRenderer(const
+   return true;
+ }
+ 
++// a web app never opens without its shared content filter lists; the user
++// waits while they are fetched and prepared, or cancels
++bool CWebPlayer::AwaitFilterLists()
++{
++  const std::set<std::string> lists = m_manager->WantFilterLists(m_profile);
++  const auto& localizeStrings = CServiceBroker::GetResourcesComponent().GetLocalizeStrings();
++  CGUIDialogProgress* dialog = nullptr;
++  FilterListWait wait;
++
++  while (!(wait = NextFilterListWait(*m_manager, lists)).list.empty() && !wait.failed)
++  {
++    std::unique_lock lock(m_playLock);
++    if (m_openFailed)
++      break;
++    lock.unlock();
++
++    if (!dialog)
++    {
++      dialog = CServiceBroker::GetGUI()->GetWindowManager().GetWindow<CGUIDialogProgress>(
++          WINDOW_DIALOG_PROGRESS);
++      if (!dialog)
++        return false;
++      dialog->SetHeading(CVariant{m_item->GetLabel().empty() ? m_profile : m_item->GetLabel()});
++      dialog->SetLine(1, CVariant{""});
++      dialog->SetLine(2, CVariant{""});
++      dialog->ShowProgressBar(false);
++      dialog->SetCanCancel(true);
++      lock.lock();
++      m_filterDialog = dialog;
++      lock.unlock();
++      dialog->Open();
++    }
++    dialog->SetLine(0, CVariant{StringUtils::Format(localizeStrings.Get(wait.message), wait.list)});
++    if (!dialog->WaitOnEvent(m_manager->FilterListsChanged()))
++      break;
++  }
++  if (dialog)
++    dialog->Close();
++
++  std::unique_lock lock(m_playLock);
++  m_filterDialog = nullptr;
++  const bool cancelled = m_openFailed;
++  lock.unlock();
++  if (cancelled)
++    return false;
++
++  if (wait.failed)
++  {
++    CLog::Log(LOGERROR, "CWebPlayer::{}: {} cannot open without the content filter list {}",
++              __FUNCTION__, m_profile, wait.list);
++    m_manager->NotifyFilterListMissing(m_profile, wait.list);
++    return false;
++  }
++  lock.lock();
++  return wait.list.empty() && !m_openFailed;
++}
++
++// with m_playLock held; a window that follows the stop is refused while the
++// dialog is modal
++void CWebPlayer::EndFilterListWait()
++{
++  if (m_manager)
++    m_manager->FilterListsChanged().Set();
++  if (m_filterDialog)
++    m_filterDialog->Close(true, 0, true, false);
++}
++
+ void CWebPlayer::StopFromClient(bool error)
+ {
+   std::unique_lock lock(m_playLock);
+   if (m_opening)
+   {
+     m_openFailed = true;
++    EndFilterListWait();
+     return;
+   }
+   if (!m_playing.exchange(false))
+--- a/xbmc/cores/WebPlayer/WebPlayer.h
++++ b/xbmc/cores/WebPlayer/WebPlayer.h
+@@ -24,6 +24,7 @@
+ #include <set>
+ 
+ class CFileItem;
++class CGUIDialogProgress;
+ class CProcessInfo;
+ class CVideoBufferDRMPRIME;
+ 
+@@ -148,6 +149,8 @@ private:
+   bool InputWakesDisplay() const;
+   bool DisplayAsleep() const;
+   void StopFromClient(bool error = false);
++  void EndFilterListWait();
++  bool AwaitFilterLists();
+ 
+   std::unique_ptr<CProcessInfo> m_processInfo;
+   CDVDClock m_clock;
+@@ -165,6 +168,8 @@ private:
+   CCriticalSection m_playLock;
+   bool m_opening{false};
+   bool m_openFailed{false};
++  bool m_closedWhileOpening{false};
++  CGUIDialogProgress* m_filterDialog{nullptr};
+   volatile std::atomic_bool m_stop{false};
+   CCriticalSection m_frameLock;
+   // a frame holds m_frameLock while the main thread configures the renderer
+--- a/xbmc/cores/WebPlayer/test/CMakeLists.txt
++++ b/xbmc/cores/WebPlayer/test/CMakeLists.txt
+@@ -1,5 +1,6 @@
+ set(SOURCES TestWebAudioSink.cpp
+             TestWebClientManager.cpp
++            TestWebFilterLists.cpp
+             TestWebPlayerDefs.cpp)
+ set(HEADERS)
+ 
+--- a/xbmc/cores/WebPlayer/test/TestWebClientManager.cpp
++++ b/xbmc/cores/WebPlayer/test/TestWebClientManager.cpp
+@@ -67,6 +67,8 @@ public:
+     filters.push_back(name);
+     return opensFilters;
+   }
++  void AddContentFilterList(const std::string&, const std::string&) override {}
++  void SetContentFilterList(const std::string&, const std::string&) override {}
+   void SetLayoutDirection(bool) override {}
+   void LoadUrl(const std::string&, const std::string& url) override { loaded.push_back(url); }
+   void Navigate(const std::string&, WebNavigation) override {}
+--- /dev/null
++++ b/xbmc/cores/WebPlayer/test/TestWebFilterLists.cpp
+@@ -0,0 +1,77 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "cores/WebPlayer/WebFilterLists.h"
++
++#include <gtest/gtest.h>
++
++using namespace KODI::WEB;
++
++namespace
++{
++
++constexpr const char* FETCHED = "Thu, 01 Jan 2026 12:00:00 GMT";
++
++} // unnamed namespace
++
++TEST(TestWebFilterLists, TheExpiresLineNamesDays)
++{
++  EXPECT_EQ(ListExpiresSeconds("! Expires: 7 days\n||ads.example^\n"), 7 * 24 * 60 * 60);
++}
++
++TEST(TestWebFilterLists, TheExpiresLineNamesHours)
++{
++  EXPECT_EQ(ListExpiresSeconds("[list]\n! Expires: 12 hours\n||ads.example^\n"), 12 * 60 * 60);
++}
++
++TEST(TestWebFilterLists, TheExpiresLineIsCaseInsensitive)
++{
++  EXPECT_EQ(ListExpiresSeconds("[list]\n! expires: 1 day\n"), 24 * 60 * 60);
++}
++
++TEST(TestWebFilterLists, AListWithoutAnExpiresLineNamesNoPeriod)
++{
++  EXPECT_EQ(ListExpiresSeconds("[list]\n||ads.example^\n"), 0);
++}
++
++TEST(TestWebFilterLists, AnExpiresLineWithoutAValueNamesNoPeriod)
++{
++  EXPECT_EQ(ListExpiresSeconds("[list]\n! Expires:\n"), 0);
++}
++
++TEST(TestWebFilterLists, AnExpiresLineWithAnUnknownUnitNamesNoPeriod)
++{
++  EXPECT_EQ(ListExpiresSeconds("[list]\n! Expires: 2 weeks\n"), 0);
++}
++
++TEST(TestWebFilterLists, ExpiresSecondsLeftWithTimeLeft)
++{
++  const int64_t left = ExpiresSecondsLeft("Thu, 01 Jan 2026 18:00:00 GMT", FETCHED, "86400");
++  EXPECT_EQ(left, 86400 - 6 * 60 * 60);
++}
++
++TEST(TestWebFilterLists, ExpiresSecondsLeftExactlyExpired)
++{
++  EXPECT_EQ(ExpiresSecondsLeft("Fri, 02 Jan 2026 12:00:00 GMT", FETCHED, "86400"), 0);
++}
++
++TEST(TestWebFilterLists, ExpiresSecondsLeftPastExpiry)
++{
++  EXPECT_EQ(ExpiresSecondsLeft("Sat, 03 Jan 2026 12:00:00 GMT", FETCHED, "86400"), -86400);
++}
++
++TEST(TestWebFilterLists, ExpiresSecondsLeftWithoutAnExpiresPeriod)
++{
++  EXPECT_EQ(ExpiresSecondsLeft("Thu, 01 Jan 2026 18:00:00 GMT", FETCHED, "0"), 0);
++}
++
++TEST(TestWebFilterLists, ExpiresSecondsLeftWithUnusableDates)
++{
++  EXPECT_EQ(ExpiresSecondsLeft("not a date", FETCHED, "86400"), 0);
++  EXPECT_EQ(ExpiresSecondsLeft("Thu, 01 Jan 2026 12:00:00 GMT", "not a date", "86400"), 0);
++}
+--- a/xbmc/cores/WebPlayer/wayland/WebHostWayland.cpp
++++ b/xbmc/cores/WebPlayer/wayland/WebHostWayland.cpp
+@@ -456,6 +456,16 @@ bool CWebHostWayland::AddFile(const std:
+   return true;
+ }
+ 
++void CWebHostWayland::AddContentFilterList(const std::string& profile, const std::string& name)
++{
++  m_host->WebViewAddContentFilterList(profile, name);
++}
++
++void CWebHostWayland::SetContentFilterList(const std::string& name, const std::string& path)
++{
++  m_host->WebSetContentFilterList(name, path);
++}
++
+ void CWebHostWayland::SetLayoutDirection(bool rightToLeft)
+ {
+   m_host->WebSetLayoutDirection(rightToLeft);
+@@ -669,6 +679,11 @@ void CWebHostWayland::OnWebViewUnavailab
+   m_observer->OnViewUnavailable(profile, message);
+ }
+ 
++void CWebHostWayland::OnWebFilterListPrepared(const std::string& name, bool prepared)
++{
++  m_observer->OnFilterListPrepared(name, prepared);
++}
++
+ void CWebHostWayland::OnWebViewUrl(const std::string& profile, const std::string& url)
+ {
+   m_observer->OnViewUrl(profile, url);
+--- a/xbmc/cores/WebPlayer/wayland/WebHostWayland.h
++++ b/xbmc/cores/WebPlayer/wayland/WebHostWayland.h
+@@ -55,6 +55,8 @@ public:
+   bool AddContentFilter(const std::string& profile,
+                         const std::string& name,
+                         const std::string& path) override;
++  void AddContentFilterList(const std::string& profile, const std::string& name) override;
++  void SetContentFilterList(const std::string& name, const std::string& path) override;
+   void SetLayoutDirection(bool rightToLeft) override;
+   void LoadUrl(const std::string& profile, const std::string& url) override;
+   void Navigate(const std::string& profile, WebNavigation action) override;
+@@ -88,6 +90,7 @@ public:
+   void OnWebClientReady() override;
+   void OnWebViewCreated(const std::string& profile, WAYLANDHOST::CWaylandSurface& surface) override;
+   void OnWebViewUnavailable(const std::string& profile, const std::string& message) override;
++  void OnWebFilterListPrepared(const std::string& name, bool prepared) override;
+   void OnWebViewUrl(const std::string& profile, const std::string& url) override;
+   void OnWebViewTitle(const std::string& profile, const std::string& title) override;
+   void OnWebViewProgress(const std::string& profile, uint32_t percent) override;
+--- a/xbmc/settings/AdvancedSettings.cpp
++++ b/xbmc/settings/AdvancedSettings.cpp
+@@ -453,6 +453,7 @@ void CAdvancedSettings::Initialize()
+   m_curlDisableIPV6 = false;      //Certain hardware/OS combinations have trouble
+                                   //with ipv6.
+   m_curlDisableHTTP2 = false;
++  m_webFilterLists.clear();
+ 
+ #if defined(TARGET_WINDOWS_DESKTOP)
+   m_minimizeToTray = false;
+@@ -969,6 +970,24 @@ void CAdvancedSettings::ParseSettingsFil
+     XMLUtils::GetInt(pElement, "nfsretries", m_nfsRetries, -1, 30);
+   }
+ 
++  pElement = pRootElement->FirstChildElement("webapps");
++  if (pElement)
++  {
++    const TiXmlElement* pLists = pElement->FirstChildElement("contentfilterlists");
++    const TiXmlElement* pList = pLists ? pLists->FirstChildElement("list") : nullptr;
++    for (; pList; pList = pList->NextSiblingElement("list"))
++    {
++      const std::string name = XMLUtils::GetAttribute(pList, "name");
++      if (name.empty())
++      {
++        CLog::Log(LOGWARNING, "Ignoring a content filter list without a name");
++        continue;
++      }
++      const TiXmlNode* url = pList->FirstChild();
++      m_webFilterLists[name] = url ? url->ValueStr() : "";
++    }
++  }
++
+   pElement = pRootElement->FirstChildElement("jsonrpc");
+   if (pElement)
+   {
+--- a/xbmc/settings/AdvancedSettings.h
++++ b/xbmc/settings/AdvancedSettings.h
+@@ -340,6 +340,9 @@ class CAdvancedSettings : public ISettin
+     bool m_curlDisableIPV6;
+     bool m_curlDisableHTTP2;
+ 
++    // shared content filter lists for web apps, name to URL; an empty URL drops a list
++    std::map<std::string, std::string> m_webFilterLists;
++
+     std::string m_caTrustFile;
+ 
+     bool m_minimizeToTray; /* win32 only */

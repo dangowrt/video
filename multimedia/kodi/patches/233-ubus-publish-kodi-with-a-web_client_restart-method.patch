@@ -1,0 +1,227 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Daniel Golle <daniel@makrotopia.org>
+Date: Mon, 7 Dec 2026 17:16:57 +0000
+Subject: [PATCH] ubus: publish kodi with a web_client_restart method
+
+The system side asks Kodi for things through an object named kodi on
+ubus. Its first method, web_client_restart, takes an optional string
+reason and hands it to CWebClientManager::RequestClientRestart(), which
+restarts the web client once no view is open; a reason of another type
+is answered with UBUS_STATUS_INVALID_ARGUMENT. CWebClientManager gives
+the object its handler in Start(), before a preloaded client is
+started, and takes it back in Stop(), before the host goes, so a
+request finds a manager that can serve it or nobody, in which case it
+succeeds and does nothing. The object is a platform service next to
+the connection, where a power backend can reach both.
+
+Signed-off-by: Daniel Golle <daniel@makrotopia.org>
+---
+ xbmc/cores/WebPlayer/WebClientManager.cpp | 16 +++++++
+ xbmc/platform/linux/CMakeLists.txt        |  6 ++-
+ xbmc/platform/linux/KodiUbusObject.cpp    | 54 +++++++++++++++++++++
+ xbmc/platform/linux/KodiUbusObject.h      | 57 +++++++++++++++++++++++
+ xbmc/platform/linux/PlatformLinux.cpp     |  6 ++-
+ 5 files changed, 136 insertions(+), 3 deletions(-)
+ create mode 100644 xbmc/platform/linux/KodiUbusObject.cpp
+ create mode 100644 xbmc/platform/linux/KodiUbusObject.h
+
+--- a/xbmc/cores/WebPlayer/WebClientManager.cpp
++++ b/xbmc/cores/WebPlayer/WebClientManager.cpp
+@@ -44,6 +44,12 @@
+ #include "windowing/GraphicContext.h"
+ #include "windowing/WinSystem.h"
+ 
++#if defined(HAS_UBUS)
++#include "platform/Platform.h"
++
++#include "platform/linux/KodiUbusObject.h"
++#endif
++
+ #include <algorithm>
+ #include <cmath>
+ #include <cstdlib>
+@@ -417,6 +423,11 @@ void CWebClientManager::Start()
+   CServiceBroker::GetWinSystem()->Register(this);
+   settings->RegisterCallback(
+       this, {CSettings::SETTING_VIDEOPLAYER_USEPRIMERENDERER, CSettings::SETTING_LOCALE_LANGUAGE});
++#if defined(HAS_UBUS)
++  // before the first client, which a request could otherwise precede
++  CServiceBroker::GetPlatform().GetComponent<UBUS::CKodiUbusObject>()->SetWebClientRestartHandler(
++      [this](const std::string& reason) { RequestClientRestart(reason); });
++#endif
+   lock.lock();
+   if (m_state == State::ABSENT)
+     SpawnIfPreloaded();
+@@ -482,6 +493,11 @@ void CWebClientManager::Stop()
+ 
+   if (m_registered)
+   {
++#if defined(HAS_UBUS)
++    CServiceBroker::GetPlatform()
++        .GetComponent<UBUS::CKodiUbusObject>()
++        ->SetWebClientRestartHandler({});
++#endif
+     if (const auto settingsComponent = CServiceBroker::GetSettingsComponent())
+       settingsComponent->GetSettings()->UnregisterCallback(this);
+     CServiceBroker::GetAddonMgr().Events().Unsubscribe(this);
+--- a/xbmc/platform/linux/CMakeLists.txt
++++ b/xbmc/platform/linux/CMakeLists.txt
+@@ -37,8 +37,10 @@ if(TARGET ${APP_NAME_LC}::DBus)
+ endif()
+ 
+ if(TARGET ${APP_NAME_LC}::Ubus)
+-  list(APPEND SOURCES UbusConnection.cpp)
+-  list(APPEND HEADERS UbusConnection.h)
++  list(APPEND SOURCES KodiUbusObject.cpp
++                      UbusConnection.cpp)
++  list(APPEND HEADERS KodiUbusObject.h
++                      UbusConnection.h)
+ endif()
+ 
+ if(ADDONS_CONFIGURE_AT_STARTUP)
+--- /dev/null
++++ b/xbmc/platform/linux/KodiUbusObject.cpp
+@@ -0,0 +1,54 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "KodiUbusObject.h"
++
++#include "platform/linux/UbusConnection.h"
++
++#include <mutex>
++#include <utility>
++
++#include <libubus.h>
++
++namespace KODI
++{
++namespace UBUS
++{
++
++CKodiUbusObject::CKodiUbusObject(std::shared_ptr<CUbusConnection> connection)
++  : m_connection(std::move(connection))
++{
++  UbusMethod restart{"web_client_restart",
++                     {{"reason", BLOBMSG_TYPE_STRING}},
++                     [this](CUbusRequest&, blob_attr** arguments)
++                     { return OnWebClientRestart(arguments); }};
++  m_registration = m_connection->Publish("kodi", {std::move(restart)});
++}
++
++CKodiUbusObject::~CKodiUbusObject()
++{
++  m_connection->Remove(m_registration);
++}
++
++void CKodiUbusObject::SetWebClientRestartHandler(WebClientRestartHandler handler)
++{
++  std::unique_lock lock(m_lock);
++  m_webClientRestart = std::move(handler);
++}
++
++int CKodiUbusObject::OnWebClientRestart(blob_attr** arguments)
++{
++  const std::string reason = arguments[0] ? blobmsg_get_string(arguments[0]) : "a ubus request";
++  std::unique_lock lock(m_lock);
++  if (m_webClientRestart)
++    m_webClientRestart(reason);
++  return UBUS_STATUS_OK;
++}
++
++} // namespace UBUS
++} // namespace KODI
+--- /dev/null
++++ b/xbmc/platform/linux/KodiUbusObject.h
+@@ -0,0 +1,57 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "platform/Platform.h"
++#include "threads/CriticalSection.h"
++
++#include <functional>
++#include <memory>
++#include <string>
++
++struct blob_attr;
++
++namespace KODI
++{
++namespace UBUS
++{
++
++class CUbusConnection;
++
++/*!
++ * \brief The object "kodi" on ubus, through which the system asks Kodi for
++ * things; a method nobody in Kodi serves at the moment succeeds and does
++ * nothing
++ */
++class CKodiUbusObject : public IPlatformService
++{
++public:
++  using WebClientRestartHandler = std::function<void(const std::string& reason)>;
++
++  explicit CKodiUbusObject(std::shared_ptr<CUbusConnection> connection);
++  ~CKodiUbusObject() override;
++
++  /*!
++   * \brief Who serves web_client_restart, nobody with an empty function;
++   * returns once the handler set before runs no more. The handler runs on
++   * the ubus thread.
++   */
++  void SetWebClientRestartHandler(WebClientRestartHandler handler);
++
++private:
++  int OnWebClientRestart(blob_attr** arguments);
++
++  const std::shared_ptr<CUbusConnection> m_connection;
++  unsigned int m_registration{0};
++  CCriticalSection m_lock;
++  WebClientRestartHandler m_webClientRestart;
++};
++
++} // namespace UBUS
++} // namespace KODI
+--- a/xbmc/platform/linux/PlatformLinux.cpp
++++ b/xbmc/platform/linux/PlatformLinux.cpp
+@@ -24,6 +24,7 @@
+ #endif
+ 
+ #if defined(HAS_UBUS)
++#include "platform/linux/KodiUbusObject.h"
+ #include "platform/linux/UbusConnection.h"
+ #endif
+ #include "platform/linux/powermanagement/LinuxPowerSyscall.h"
+@@ -95,7 +96,9 @@ bool CPlatformLinux::InitStageOne()
+ #endif
+ 
+ #if defined(HAS_UBUS)
+-  RegisterComponent(std::make_shared<KODI::UBUS::CUbusConnection>());
++  const auto ubus = std::make_shared<KODI::UBUS::CUbusConnection>();
++  RegisterComponent(ubus);
++  RegisterComponent(std::make_shared<KODI::UBUS::CKodiUbusObject>(ubus));
+ #endif
+ 
+   RegisterPowerManagement();
+@@ -166,6 +169,7 @@ bool CPlatformLinux::InitStageTwo()
+ void CPlatformLinux::DeinitStageOne()
+ {
+ #if defined(HAS_UBUS)
++  DeregisterComponent(typeid(KODI::UBUS::CKodiUbusObject));
+   GetComponent<KODI::UBUS::CUbusConnection>()->Stop();
+   DeregisterComponent(typeid(KODI::UBUS::CUbusConnection));
+ #endif

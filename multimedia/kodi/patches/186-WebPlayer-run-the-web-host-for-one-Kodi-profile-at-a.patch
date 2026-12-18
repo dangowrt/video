@@ -1,0 +1,159 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Daniel Golle <daniel@makrotopia.org>
+Date: Fri, 18 Dec 2026 11:21:29 +0000
+Subject: [PATCH] WebPlayer: run the web host for one Kodi profile at a time
+
+The web client keeps its cookies, logins and other data under the
+profile of Kodi it was started with, and the stored filter lists, the
+kept disk cache and the set of enabled web apps are that profile's too.
+The host was started once with Kodi, so every Kodi profile used the
+data of the first one.
+
+A profile switch, a log-off and the deletion of the profile in use now
+end a web app that is open and stop the web host before the profile is
+unloaded, and the host starts again once a profile is logged in. On the
+login screen no web client runs. The cache in Kodi's temporary
+directory, used while the disk cache setting is off, belongs to no
+profile and is removed when the host stops.
+
+Signed-off-by: Daniel Golle <daniel@makrotopia.org>
+---
+ xbmc/application/Application.cpp              | 31 ++++++++++++++-----
+ xbmc/application/Application.h                | 11 +++++++
+ .../ApplicationMessageHandling.cpp            |  8 +++--
+ .../WebPlayer/wayland/WebHostWayland.cpp      |  3 ++
+ xbmc/profiles/ProfileManager.cpp              |  6 ++++
+ 5 files changed, 50 insertions(+), 9 deletions(-)
+
+--- a/xbmc/application/Application.cpp
++++ b/xbmc/application/Application.cpp
+@@ -801,9 +801,8 @@ bool CApplication::Initialize()
+       uiInitializationFinished = firstWindow != WINDOW_STARTUP_ANIM;
+     }
+ 
+-#if defined(HAVE_WAYLAND_SERVER)
+-    GetComponent<KODI::WEB::CWebClientManager>()->Start();
+-#endif
++    if (!profileManager->UsingLoginScreen())
++      StartWebHost();
+   }
+ 
+   g_sysinfo.Refresh();
+@@ -1725,10 +1724,7 @@ bool CApplication::Cleanup()
+   {
+     ResetCurrentItem();
+     StopPlaying();
+-
+-#if defined(HAVE_WAYLAND_SERVER)
+-    GetComponent<KODI::WEB::CWebClientManager>()->Stop();
+-#endif
++    StopWebHost();
+ 
+     if (m_ServiceManager)
+       m_ServiceManager->DeinitStageThree();
+@@ -2803,6 +2799,27 @@ std::string CApplication::GetCurrentPlay
+   return appPlayer->GetCurrentPlayer();
+ }
+ 
++void CApplication::StartWebHost()
++{
++#if defined(HAVE_WAYLAND_SERVER)
++  GetComponent<KODI::WEB::CWebClientManager>()->Start();
++#endif
++}
++
++void CApplication::StopWebHost()
++{
++#if defined(HAVE_WAYLAND_SERVER)
++  const auto appPlayer = GetComponent<CApplicationPlayer>();
++  if (appPlayer->GetCurrentPlayer() == KODI::WEB::PLAYER_NAME)
++  {
++    StopPlaying();
++    // StopPlaying() leaves a web app alone that is still opening
++    appPlayer->ClosePlayer();
++  }
++  GetComponent<KODI::WEB::CWebClientManager>()->Stop();
++#endif
++}
++
+ void CApplication::UpdateLibraries()
+ {
+   const std::shared_ptr<CSettings> settings = CServiceBroker::GetSettingsComponent()->GetSettings();
+--- a/xbmc/application/Application.h
++++ b/xbmc/application/Application.h
+@@ -164,6 +164,17 @@ public:
+ 
+   void UpdateLibraries();
+ 
++  /*!
++  \brief Starts the web host for the profile in use.
++  */
++  void StartWebHost();
++
++  /*!
++  \brief Stops a web app and the web host, whose data belongs to the profile in use.
++  Call it without holding the profile lock.
++  */
++  void StopWebHost();
++
+   void UpdateCurrentPlayArt();
+ 
+   bool ExecuteXBMCAction(std::string action, const std::shared_ptr<CGUIListItem>& item = NULL);
+--- a/xbmc/application/ApplicationMessageHandling.cpp
++++ b/xbmc/application/ApplicationMessageHandling.cpp
+@@ -386,8 +386,12 @@ void CApplicationMessageHandling::OnAppl
+     {
+       const int profile = pMsg->param1;
+       if (profile > INVALID_PROFILE_ID)
+-        CServiceBroker::GetSettingsComponent()->GetProfileManager()->LoadProfile(
+-            static_cast<unsigned int>(profile));
++      {
++        const auto profileManager = CServiceBroker::GetSettingsComponent()->GetProfileManager();
++        if (static_cast<size_t>(profile) < profileManager->GetNumberOfProfiles())
++          g_application.StopWebHost();
++        profileManager->LoadProfile(static_cast<unsigned int>(profile));
++      }
+     }
+ 
+     break;
+--- a/xbmc/cores/WebPlayer/wayland/WebHostWayland.cpp
++++ b/xbmc/cores/WebPlayer/wayland/WebHostWayland.cpp
+@@ -286,6 +286,9 @@ void CWebHostWayland::Stop()
+   m_video.reset();
+   m_views.clear();
+   m_surfaces.clear();
++  // holds responses to the requests of the Kodi profile that was in use
++  if (XFILE::CDirectory::Exists(CACHE_TEMP))
++    XFILE::CDirectory::RemoveRecursive(CACHE_TEMP);
+ }
+ 
+ bool CWebHostWayland::HasCapability(WebCapability capability) const
+--- a/xbmc/profiles/ProfileManager.cpp
++++ b/xbmc/profiles/ProfileManager.cpp
+@@ -434,6 +434,7 @@ void CProfileManager::FinalizeLoadProfil
+   {
+     pvrManager.Init();
+     serviceAddons.Start();
++    g_application.StartWebHost();
+     g_application.UpdateLibraries();
+   }
+ 
+@@ -469,6 +470,7 @@ void CProfileManager::LogOff()
+   {
+     networkManager.NetworkMessage(CNetworkBase::SERVICES_DOWN, 1);
+   }
++  g_application.StopWebHost();
+ 
+   LoadMasterProfileForLogin();
+ 
+@@ -488,6 +490,10 @@ void CProfileManager::LogOff()
+ 
+ bool CProfileManager::DeleteProfile(unsigned int index)
+ {
++  // LoadProfile() below would stop it while holding m_critical
++  if (index == GetCurrentProfileIndex())
++    g_application.StopWebHost();
++
+   std::unique_lock lock(m_critical);
+   const CProfile* profile = GetProfile(index);
+   if (!profile)

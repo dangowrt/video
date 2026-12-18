@@ -1,0 +1,436 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Daniel Golle <daniel@makrotopia.org>
+Date: Mon, 7 Dec 2026 18:21:15 +0000
+Subject: [PATCH] powermanagement: run the sleep jobs before procd suspends
+
+procd announces every suspend to the subscribers of its system object,
+waits for their replies before it writes /sys/power/state and sends a
+resume notification once the system is back. CUbusPowerSyscall
+subscribes, answers a suspend notification once the application
+thread has run the sleep jobs and runs the wake jobs on the resume
+notification, so both run for every suspend, whoever requested it.
+When procd cancels the cycle or the system object goes away, the wake
+jobs run if the sleep jobs did. A notification that arrives before the
+application loop runs is answered at once, as no sleep job can run
+yet. CanSuspend() holds while the object offers suspend and its board
+method lists a sleep state, read each time the object appears; the
+capabilities of an appearance that offers suspend are reported once
+that reply is in, and a pending report is dropped when the object
+appears again or goes away.
+
+Signed-off-by: Daniel Golle <daniel@makrotopia.org>
+---
+ .../powermanagement/UbusPowerSyscall.cpp      | 249 +++++++++++++++++-
+ .../linux/powermanagement/UbusPowerSyscall.h  |  50 +++-
+ 2 files changed, 283 insertions(+), 16 deletions(-)
+
+--- a/xbmc/platform/linux/powermanagement/UbusPowerSyscall.cpp
++++ b/xbmc/platform/linux/powermanagement/UbusPowerSyscall.cpp
+@@ -23,6 +23,36 @@ using namespace KODI::UBUS;
+ namespace
+ {
+ 
++enum
++{
++  SUSPEND_ID,
++  SUSPEND_STATE,
++  SUSPEND_MAX
++};
++
++const blobmsg_policy suspendPolicy[SUSPEND_MAX] = {
++    {"id", BLOBMSG_TYPE_INT32},
++    {"state", BLOBMSG_TYPE_STRING},
++};
++
++enum
++{
++  RESUME_ID,
++  RESUME_RESULT,
++  RESUME_STATE,
++  RESUME_ASLEEP_MS,
++  RESUME_WAKEUP_IRQ,
++  RESUME_MAX
++};
++
++const blobmsg_policy resumePolicy[RESUME_MAX] = {
++    {"id", BLOBMSG_TYPE_INT32},         {"result", BLOBMSG_TYPE_INT32},
++    {"state", BLOBMSG_TYPE_STRING},     {"asleep_ms", BLOBMSG_TYPE_INT64},
++    {"wakeup_irq", BLOBMSG_TYPE_INT32},
++};
++
++const blobmsg_policy boardPolicy = {"suspend", BLOBMSG_TYPE_ARRAY};
++
+ bool MethodOffered(blob_attr* signature, const std::string& method)
+ {
+   blob_attr* attr;
+@@ -36,18 +66,38 @@ bool MethodOffered(blob_attr* signature,
+   return false;
+ }
+ 
++std::string StatesFormat(blob_attr* states)
++{
++  std::string list;
++  blob_attr* state;
++  size_t rem;
++
++  blobmsg_for_each_attr(state, states, rem)
++  {
++    if (!list.empty())
++      list += ' ';
++    list += blobmsg_get_string(state);
++  }
++  return list;
++}
++
+ } // namespace
+ 
+ CUbusPowerSyscall::CUbusPowerSyscall(std::shared_ptr<CUbusConnection> connection)
+-  : m_connection(std::move(connection))
++  : m_connection(std::move(connection)),
++    m_offer(std::make_shared<Offer>())
+ {
+   CLog::Log(LOGINFO, "Selected ubus as PowerSyscall");
+ 
+   m_watch = m_connection->Watch("system", [this](blob_attr* signature) { OnSystem(signature); });
++  m_subscription = m_connection->Subscribe(
++      "system", [this](CUbusRequest& request, const std::string& type, blob_attr* message)
++      { return OnNotification(request, type, message); });
+ }
+ 
+ CUbusPowerSyscall::~CUbusPowerSyscall()
+ {
++  m_connection->Remove(m_subscription);
+   m_connection->Remove(m_watch);
+ }
+ 
+@@ -61,6 +111,12 @@ bool CUbusPowerSyscall::Reboot()
+   return SystemCall("reboot");
+ }
+ 
++// OnSleep() runs when procd announces the suspend, as for any other caller
++bool CUbusPowerSyscall::Suspend()
++{
++  return SystemCall("suspend");
++}
++
+ bool CUbusPowerSyscall::SystemCall(const char* method)
+ {
+   return m_connection->Invoke("system", method, nullptr,
+@@ -72,38 +128,211 @@ bool CUbusPowerSyscall::SystemCall(const
+                               });
+ }
+ 
++void CUbusPowerSyscall::BoardRead(const PowerCapabilities& offered, unsigned int appearance)
++{
++  m_connection->Invoke(
++      "system", "board", nullptr,
++      [offer = m_offer, offered, appearance](int status, blob_attr* reply)
++      {
++        blob_attr* states = nullptr;
++
++        if (!status && reply)
++          blobmsg_parse(&boardPolicy, 1, &states, blob_data(reply), blob_len(reply));
++        const int count =
++            states ? blobmsg_check_array_len(states, BLOBMSG_TYPE_STRING, blob_raw_len(states))
++                   : -1;
++
++        std::unique_lock lock(offer->lock);
++        if (offer->appearance != appearance)
++          return;
++        offer->canSuspend = count > 0;
++        offer->report = offered;
++        offer->report->suspend = count > 0;
++        lock.unlock();
++
++        if (status)
++          CLog::Log(LOGWARNING, "CUbusPowerSyscall: system board failed: {}",
++                    ubus_strerror(status));
++        CLog::Log(LOGINFO, "CUbusPowerSyscall: sleep states offered: {}",
++                  count > 0 ? StatesFormat(states) : "none");
++      });
++}
++
+ void CUbusPowerSyscall::OnSystem(blob_attr* signature)
+ {
+   PowerCapabilities offered;
+   offered.powerdown = MethodOffered(signature, "poweroff");
+   offered.reboot = MethodOffered(signature, "reboot");
++  const bool suspend = MethodOffered(signature, "suspend");
+   m_canPowerdown = offered.powerdown;
+   m_canReboot = offered.reboot;
+ 
+-  std::unique_lock lock(m_reportLock);
+-  m_report.reset();
+-  if (signature)
+-    m_report = offered;
++  std::unique_lock lock(m_offer->lock);
++  const unsigned int appearance = ++m_offer->appearance;
++  m_offer->canSuspend = false;
++  m_offer->report.reset();
++  if (signature && !suspend)
++    m_offer->report = offered;
+   lock.unlock();
+ 
+   if (!signature)
+   {
+     CLog::Log(LOGINFO, "CUbusPowerSyscall: system is gone");
++    std::unique_lock cycleLock(m_lock);
++    CycleCancel("system is gone");
+     return;
+   }
+ 
+-  CLog::Log(LOGINFO, "CUbusPowerSyscall: system offers poweroff: {}, reboot: {}", offered.powerdown,
+-            offered.reboot);
++  CLog::Log(LOGINFO, "CUbusPowerSyscall: system offers poweroff: {}, reboot: {}, suspend: {}",
++            offered.powerdown, offered.reboot, suspend);
++  if (suspend)
++    BoardRead(offered, appearance);
++}
++
++int CUbusPowerSyscall::OnNotification(CUbusRequest& request,
++                                      const std::string& type,
++                                      blob_attr* message)
++{
++  if (type == "suspend")
++    OnSuspend(request, message);
++  else if (type == "resume")
++    OnResume(message);
++
++  return UBUS_STATUS_OK;
++}
++
++void CUbusPowerSyscall::OnSuspend(CUbusRequest& request, blob_attr* message)
++{
++  blob_attr* tb[SUSPEND_MAX];
++
++  blobmsg_parse(suspendPolicy, SUSPEND_MAX, tb, blob_data(message), blob_len(message));
++  if (!tb[SUSPEND_ID])
++    return;
++
++  const uint32_t id = blobmsg_get_u32(tb[SUSPEND_ID]);
++  CLog::Log(LOGINFO, "CUbusPowerSyscall: suspend {} to {} announced", id,
++            tb[SUSPEND_STATE] ? blobmsg_get_string(tb[SUSPEND_STATE]) : "?");
++
++  // the application loop runs the sleep jobs; before it runs there is nothing to prepare
++  if (!m_pumping)
++    return;
++
++  std::unique_lock lock(m_lock);
++  switch (m_cycle)
++  {
++    case Cycle::NONE:
++    case Cycle::REQUESTED:
++      m_reply = request.Defer();
++      m_cycle = Cycle::REQUESTED;
++      break;
++    case Cycle::SLEEPING:
++      m_reply = request.Defer();
++      m_cancelled = false;
++      break;
++    case Cycle::PREPARED:
++    case Cycle::WOKEN:
++      // the sleep jobs of an earlier cycle have run and their wake jobs have not
++      m_cycle = Cycle::PREPARED;
++      break;
++  }
++  m_cycleId = id;
++}
++
++void CUbusPowerSyscall::OnResume(blob_attr* message)
++{
++  blob_attr* tb[RESUME_MAX];
++
++  blobmsg_parse(resumePolicy, RESUME_MAX, tb, blob_data(message), blob_len(message));
++  if (!tb[RESUME_ID])
++    return;
++
++  const uint32_t id = blobmsg_get_u32(tb[RESUME_ID]);
++  const int result =
++      tb[RESUME_RESULT] ? static_cast<int32_t>(blobmsg_get_u32(tb[RESUME_RESULT])) : 0;
++  CLog::Log(LOGINFO,
++            "CUbusPowerSyscall: resume {}: result {}, state {}, asleep {} ms, wakeup irq {}", id,
++            result, tb[RESUME_STATE] ? blobmsg_get_string(tb[RESUME_STATE]) : "?",
++            tb[RESUME_ASLEEP_MS] ? blobmsg_get_u64(tb[RESUME_ASLEEP_MS]) : 0,
++            tb[RESUME_WAKEUP_IRQ] ? std::to_string(blobmsg_get_u32(tb[RESUME_WAKEUP_IRQ])) : "-");
++
++  std::unique_lock lock(m_lock);
++  if (m_cycle == Cycle::NONE || id != m_cycleId)
++    return;
++
++  if (m_cycle == Cycle::PREPARED)
++    m_cycle = Cycle::WOKEN;
++  else
++    CycleCancel("procd ended the cycle");
++}
++
++// with m_lock held
++void CUbusPowerSyscall::CycleCancel(const char* reason)
++{
++  switch (m_cycle)
++  {
++    case Cycle::NONE:
++    case Cycle::WOKEN:
++      return;
++    case Cycle::REQUESTED:
++      m_cycle = Cycle::NONE;
++      break;
++    case Cycle::SLEEPING:
++      m_cancelled = true;
++      break;
++    case Cycle::PREPARED:
++      m_cycle = Cycle::WOKEN;
++      break;
++  }
++  m_reply.reset();
++  CLog::Log(LOGINFO, "CUbusPowerSyscall: suspend {} cancelled: {}", m_cycleId, reason);
+ }
+ 
+ bool CUbusPowerSyscall::PumpPowerEvents(IPowerEventsCallback* callback)
+ {
+-  std::unique_lock lock(m_reportLock);
+-  const std::optional<PowerCapabilities> report = std::exchange(m_report, std::nullopt);
++  m_pumping = true;
++
++  std::unique_lock lock(m_offer->lock);
++  const std::optional<PowerCapabilities> report = std::exchange(m_offer->report, std::nullopt);
+   lock.unlock();
+ 
+   if (report)
+     callback->OnCapabilitiesChanged(*report);
+ 
+-  return CPowerSyscallWithoutEvents::PumpPowerEvents(callback) || report;
++  return CycleAdvance(callback) || report;
++}
++
++bool CUbusPowerSyscall::CycleAdvance(IPowerEventsCallback* callback)
++{
++  std::unique_lock lock(m_lock);
++  if (m_cycle == Cycle::WOKEN)
++  {
++    m_cycle = Cycle::NONE;
++    lock.unlock();
++    callback->OnWake();
++    return true;
++  }
++
++  if (m_cycle != Cycle::REQUESTED)
++    return false;
++
++  m_cycle = Cycle::SLEEPING;
++  m_cancelled = false;
++  lock.unlock();
++
++  callback->OnSleep();
++
++  lock.lock();
++  if (m_cancelled)
++  {
++    m_cycle = Cycle::WOKEN;
++    return true;
++  }
++
++  m_cycle = Cycle::PREPARED;
++  const auto reply = std::move(m_reply);
++  lock.unlock();
++
++  if (reply)
++    reply->Complete(UBUS_STATUS_OK);
++  return true;
+ }
+--- a/xbmc/platform/linux/powermanagement/UbusPowerSyscall.h
++++ b/xbmc/platform/linux/powermanagement/UbusPowerSyscall.h
+@@ -12,8 +12,10 @@
+ #include "threads/CriticalSection.h"
+ 
+ #include <atomic>
++#include <cstdint>
+ #include <memory>
+ #include <optional>
++#include <string>
+ 
+ struct blob_attr;
+ 
+@@ -22,26 +24,30 @@ namespace KODI
+ namespace UBUS
+ {
+ class CUbusConnection;
++class CUbusDeferredReply;
++class CUbusRequest;
+ } // namespace UBUS
+ } // namespace KODI
+ 
+ /*!
+  * \brief Power management through procd's system object on OpenWrt. Kodi
+- * offers what that object offers to it under the ubus ACL.
++ * offers what that object offers to it under the ubus ACL. procd announces
++ * every suspend to its subscribers and waits for their replies, so Kodi runs
++ * its sleep jobs before the system sleeps, whoever asked for it.
+  */
+-class CUbusPowerSyscall : public CPowerSyscallWithoutEvents
++class CUbusPowerSyscall : public CAbstractPowerSyscall
+ {
+ public:
+   explicit CUbusPowerSyscall(std::shared_ptr<KODI::UBUS::CUbusConnection> connection);
+   ~CUbusPowerSyscall() override;
+ 
+   bool Powerdown() override;
+-  bool Suspend() override { return false; }
++  bool Suspend() override;
+   bool Hibernate() override { return false; }
+   bool Reboot() override;
+ 
+   bool CanPowerdown() override { return m_canPowerdown; }
+-  bool CanSuspend() override { return false; }
++  bool CanSuspend() override { return m_offer->canSuspend; }
+   bool CanHibernate() override { return false; }
+   bool CanReboot() override { return m_canReboot; }
+   int BatteryLevel() override { return 0; }
+@@ -49,14 +55,46 @@ public:
+   bool PumpPowerEvents(IPowerEventsCallback* callback) override;
+ 
+ private:
++  enum class Cycle
++  {
++    NONE,
++    REQUESTED,
++    SLEEPING,
++    PREPARED,
++    WOKEN,
++  };
++
++  // shared with the board reply, which may arrive after this object is gone
++  struct Offer
++  {
++    std::atomic<bool> canSuspend{false};
++    CCriticalSection lock;
++    unsigned int appearance{0};
++    std::optional<PowerCapabilities> report;
++  };
++
+   bool SystemCall(const char* method);
++  bool CycleAdvance(IPowerEventsCallback* callback);
++  void BoardRead(const PowerCapabilities& offered, unsigned int appearance);
+   void OnSystem(blob_attr* signature);
++  int OnNotification(KODI::UBUS::CUbusRequest& request,
++                     const std::string& type,
++                     blob_attr* message);
++  void OnSuspend(KODI::UBUS::CUbusRequest& request, blob_attr* message);
++  void OnResume(blob_attr* message);
++  void CycleCancel(const char* reason);
+ 
+   const std::shared_ptr<KODI::UBUS::CUbusConnection> m_connection;
++  const std::shared_ptr<Offer> m_offer;
+   std::atomic<bool> m_canPowerdown{false};
+   std::atomic<bool> m_canReboot{false};
++  std::atomic<bool> m_pumping{false};
+   unsigned int m_watch{0};
++  unsigned int m_subscription{0};
+ 
+-  CCriticalSection m_reportLock;
+-  std::optional<PowerCapabilities> m_report;
++  CCriticalSection m_lock;
++  Cycle m_cycle{Cycle::NONE};
++  bool m_cancelled{false};
++  uint32_t m_cycleId{0};
++  std::shared_ptr<KODI::UBUS::CUbusDeferredReply> m_reply;
+ };

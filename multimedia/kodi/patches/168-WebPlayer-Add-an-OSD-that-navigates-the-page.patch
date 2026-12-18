@@ -1,0 +1,474 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Daniel Golle <daniel@makrotopia.org>
+Date: Tue, 3 Nov 2026 17:07:13 +0000
+Subject: [PATCH] [WebPlayer] Add an OSD that navigates the page
+
+A page in the web window comes without the controls of a browser, so
+the web OSD provides them: it shows the title and the URL of the page
+and goes back and forward in its history, loads it again and stops the
+web app. Escape and Menu open the OSD from the web window, and Menu
+closes it.
+
+Signed-off-by: Daniel Golle <daniel@makrotopia.org>
+---
+ .../resources/strings.po                      |  19 ++-
+ addons/skin.estuary/xml/DialogWebOSD.xml      |  63 ++++++++++
+ system/keymaps/gamepad.xml                    |   5 +
+ system/keymaps/keyboard.xml                   |   7 ++
+ system/keymaps/remote.xml                     |  12 ++
+ xbmc/cores/WebPlayer/CMakeLists.txt           |   6 +-
+ xbmc/cores/WebPlayer/GUIDialogWebOSD.cpp      | 111 ++++++++++++++++++
+ xbmc/cores/WebPlayer/GUIDialogWebOSD.h        |  42 +++++++
+ .../WebPlayer/GUIWindowFullScreenWeb.cpp      |  19 +++
+ xbmc/cores/WebPlayer/GUIWindowFullScreenWeb.h |   8 +-
+ xbmc/guilib/GUIWindowManager.cpp              |   3 +
+ xbmc/guilib/WindowIDs.dox                     |   1 +
+ xbmc/guilib/WindowIDs.h                       |   1 +
+ xbmc/input/WindowTranslator.cpp               |   1 +
+ 14 files changed, 293 insertions(+), 5 deletions(-)
+ create mode 100644 addons/skin.estuary/xml/DialogWebOSD.xml
+ create mode 100644 xbmc/cores/WebPlayer/GUIDialogWebOSD.cpp
+ create mode 100644 xbmc/cores/WebPlayer/GUIDialogWebOSD.h
+
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -25921,7 +25921,24 @@ msgctxt "#40243"
+ msgid "Web apps"
+ msgstr ""
+ 
+-#empty strings from id 40244 to 40248
++
++#. Web OSD button going back in the page's history
++#: addons/skin.estuary/xml/DialogWebOSD.xml
++msgctxt "#40246"
++msgid "Back"
++msgstr ""
++
++#. Web OSD button going forward in the page's history
++#: addons/skin.estuary/xml/DialogWebOSD.xml
++msgctxt "#40247"
++msgid "Forward"
++msgstr ""
++
++#. Web OSD button loading the page again
++#: addons/skin.estuary/xml/DialogWebOSD.xml
++msgctxt "#40248"
++msgid "Reload"
++msgstr ""
+ 
+ #. Name of the setting that keeps the files web apps download on disk
+ #: system/settings/settings.xml
+--- /dev/null
++++ b/addons/skin.estuary/xml/DialogWebOSD.xml
+@@ -0,0 +1,63 @@
++<?xml version="1.0" encoding="UTF-8"?>
++<window>
++	<defaultcontrol always="true">13</defaultcontrol>
++	<depth>DepthOSD</depth>
++	<include>Animation_TopSlide</include>
++	<controls>
++		<control type="group">
++			<left>0</left>
++			<top>0</top>
++			<width>100%</width>
++			<height>250</height>
++			<control type="image">
++				<left>0</left>
++				<top>0</top>
++				<width>100%</width>
++				<height>250</height>
++				<texture colordiffuse="dialog_tint">colors/white.png</texture>
++			</control>
++			<control type="label" id="2">
++				<left>60</left>
++				<top>20</top>
++				<width>1800</width>
++				<height>60</height>
++				<font>font37</font>
++				<aligny>center</aligny>
++				<shadowcolor>black</shadowcolor>
++			</control>
++			<control type="label" id="3">
++				<left>60</left>
++				<top>80</top>
++				<width>1800</width>
++				<height>40</height>
++				<font>font12</font>
++				<textcolor>grey</textcolor>
++				<aligny>center</aligny>
++			</control>
++			<control type="grouplist" id="9000">
++				<left>60</left>
++				<top>135</top>
++				<width>1800</width>
++				<height>100</height>
++				<orientation>horizontal</orientation>
++				<itemgap>20</itemgap>
++				<include content="DefaultDialogButton">
++					<param name="id" value="11" />
++					<param name="label" value="$LOCALIZE[40246]" />
++				</include>
++				<include content="DefaultDialogButton">
++					<param name="id" value="12" />
++					<param name="label" value="$LOCALIZE[40247]" />
++				</include>
++				<include content="DefaultDialogButton">
++					<param name="id" value="13" />
++					<param name="label" value="$LOCALIZE[40248]" />
++				</include>
++				<include content="DefaultDialogButton">
++					<param name="id" value="14" />
++					<param name="label" value="$LOCALIZE[15067]" />
++				</include>
++			</control>
++		</control>
++	</controls>
++</window>
+--- a/system/keymaps/gamepad.xml
++++ b/system/keymaps/gamepad.xml
+@@ -99,6 +99,11 @@
+       <dpadright>StepForward</dpadright>
+     </gamepad>
+   </FullscreenGame>
++  <FullscreenWeb>
++    <gamepad>
++      <start>OSD</start>
++    </gamepad>
++  </FullscreenWeb>
+   <FullscreenLiveTV>
+     <gamepad>
+       <dpadleft>StepBack</dpadleft>
+--- a/system/keymaps/keyboard.xml
++++ b/system/keymaps/keyboard.xml
+@@ -481,9 +481,16 @@
+   </FullscreenGame>
+   <FullscreenWeb>
+     <keyboard>
++      <escape>OSD</escape>
++      <menu>OSD</menu>
+       <home>ActivateWindow(Home)</home>
+     </keyboard>
+   </FullscreenWeb>
++  <WebOSD>
++    <keyboard>
++      <menu>OSD</menu>
++    </keyboard>
++  </WebOSD>
+   <GameOSD>
+     <keyboard>
+       <m>OSD</m>
+--- a/system/keymaps/remote.xml
++++ b/system/keymaps/remote.xml
+@@ -222,6 +222,18 @@
+       <info>Info</info>
+     </remote>
+   </FullscreenGame>
++  <FullscreenWeb>
++    <remote>
++      <menu>OSD</menu>
++      <contentsmenu>OSD</contentsmenu>
++      <rootmenu>OSD</rootmenu>
++    </remote>
++  </FullscreenWeb>
++  <WebOSD>
++    <remote>
++      <menu>OSD</menu>
++    </remote>
++  </WebOSD>
+   <VideoTimeSeek>
+     <remote>
+       <select>Select</select>
+--- a/xbmc/cores/WebPlayer/CMakeLists.txt
++++ b/xbmc/cores/WebPlayer/CMakeLists.txt
+@@ -1,9 +1,11 @@
+ if(TARGET ${APP_NAME_LC}::WaylandServer)
+-  set(SOURCES GUIWindowFullScreenWeb.cpp
++  set(SOURCES GUIDialogWebOSD.cpp
++              GUIWindowFullScreenWeb.cpp
+               WebClientManager.cpp
+               WebPlayer.cpp)
+ 
+-  set(HEADERS GUIWindowFullScreenWeb.h
++  set(HEADERS GUIDialogWebOSD.h
++              GUIWindowFullScreenWeb.h
+               IWebHost.h
+               WebApp.h
+               WebClientManager.h
+--- /dev/null
++++ b/xbmc/cores/WebPlayer/GUIDialogWebOSD.cpp
+@@ -0,0 +1,111 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "GUIDialogWebOSD.h"
++
++#include "ServiceBroker.h"
++#include "application/ApplicationComponents.h"
++#include "guilib/GUIMessage.h"
++#include "guilib/WindowIDs.h"
++#include "input/actions/Action.h"
++#include "input/actions/ActionIDs.h"
++#include "messaging/ApplicationMessenger.h"
++
++using namespace KODI::WEB;
++
++namespace
++{
++
++constexpr int CTL_LABEL_TITLE = 2;
++constexpr int CTL_LABEL_URL = 3;
++constexpr int CTL_BUTTON_BACK = 11;
++constexpr int CTL_BUTTON_FORWARD = 12;
++constexpr int CTL_BUTTON_RELOAD = 13;
++constexpr int CTL_BUTTON_CLOSE = 14;
++
++std::shared_ptr<CWebClientManager> Manager()
++{
++  return CServiceBroker::GetAppComponents().GetComponent<CWebClientManager>();
++}
++
++} // unnamed namespace
++
++CGUIDialogWebOSD::CGUIDialogWebOSD() : CGUIDialog(WINDOW_DIALOG_WEB_OSD, "DialogWebOSD.xml")
++{
++  m_loadType = KEEP_IN_MEMORY;
++}
++
++bool CGUIDialogWebOSD::OnAction(const CAction& action)
++{
++  if (action.GetID() == ACTION_SHOW_OSD)
++  {
++    Close();
++    return true;
++  }
++
++  return CGUIDialog::OnAction(action);
++}
++
++bool CGUIDialogWebOSD::OnMessage(CGUIMessage& message)
++{
++  if (message.GetMessage() != GUI_MSG_CLICKED)
++    return CGUIDialog::OnMessage(message);
++
++  const auto manager = Manager();
++  switch (message.GetSenderId())
++  {
++    case CTL_BUTTON_BACK:
++      manager->Navigate(m_shown.profile, WebNavigation::BACK);
++      break;
++    case CTL_BUTTON_FORWARD:
++      manager->Navigate(m_shown.profile, WebNavigation::FORWARD);
++      break;
++    case CTL_BUTTON_RELOAD:
++      manager->Navigate(m_shown.profile, WebNavigation::RELOAD);
++      break;
++    case CTL_BUTTON_CLOSE:
++      CServiceBroker::GetAppMessenger()->PostMsg(TMSG_MEDIA_STOP);
++      break;
++    default:
++      return CGUIDialog::OnMessage(message);
++  }
++
++  Close();
++  return true;
++}
++
++void CGUIDialogWebOSD::FrameMove()
++{
++  UpdateControls(false);
++  CGUIDialog::FrameMove();
++}
++
++void CGUIDialogWebOSD::OnInitWindow()
++{
++  UpdateControls(true);
++  CGUIDialog::OnInitWindow();
++  if (m_shown.canGoBack)
++    SET_CONTROL_FOCUS(CTL_BUTTON_BACK, 0);
++}
++
++void CGUIDialogWebOSD::UpdateControls(bool force)
++{
++  CWebClientManager::ViewState shown;
++  if (const auto manager = Manager())
++    manager->GetShownView(shown);
++
++  if (force || shown.title != m_shown.title)
++    SET_CONTROL_LABEL(CTL_LABEL_TITLE, shown.title);
++  if (force || shown.url != m_shown.url)
++    SET_CONTROL_LABEL(CTL_LABEL_URL, shown.url);
++  if (force || shown.canGoBack != m_shown.canGoBack)
++    CONTROL_ENABLE_ON_CONDITION(CTL_BUTTON_BACK, shown.canGoBack);
++  if (force || shown.canGoForward != m_shown.canGoForward)
++    CONTROL_ENABLE_ON_CONDITION(CTL_BUTTON_FORWARD, shown.canGoForward);
++  m_shown = std::move(shown);
++}
+--- /dev/null
++++ b/xbmc/cores/WebPlayer/GUIDialogWebOSD.h
+@@ -0,0 +1,42 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "WebClientManager.h"
++#include "guilib/GUIDialog.h"
++
++namespace KODI
++{
++namespace WEB
++{
++
++/*!
++ * \brief The bar shown over a web page: its title and address, history
++ * navigation, reload and closing the page
++ */
++class CGUIDialogWebOSD : public CGUIDialog
++{
++public:
++  CGUIDialogWebOSD();
++
++  bool OnAction(const CAction& action) override;
++  bool OnMessage(CGUIMessage& message) override;
++  void FrameMove() override;
++
++protected:
++  void OnInitWindow() override;
++
++private:
++  void UpdateControls(bool force);
++
++  CWebClientManager::ViewState m_shown;
++};
++
++} // namespace WEB
++} // namespace KODI
+--- a/xbmc/cores/WebPlayer/GUIWindowFullScreenWeb.cpp
++++ b/xbmc/cores/WebPlayer/GUIWindowFullScreenWeb.cpp
+@@ -12,6 +12,7 @@
+ #include "application/ApplicationComponents.h"
+ #include "application/ApplicationPlayer.h"
+ #include "guilib/GUIComponent.h"
++#include "guilib/GUIDialog.h"
+ #include "guilib/GUIWindowManager.h"
+ #include "guilib/WindowIDs.h"
+ #include "input/actions/Action.h"
+@@ -83,6 +84,10 @@ bool CGUIWindowFullScreenWeb::OnAction(c
+ {
+   switch (action.GetID())
+   {
++    case ACTION_SHOW_OSD:
++    case ACTION_TRIGGER_OSD:
++      ToggleOSD();
++      return true;
+     case ACTION_SHOW_GUI:
+       CServiceBroker::GetGUI()->GetWindowManager().PreviousWindow();
+       return true;
+@@ -163,3 +168,17 @@ void CGUIWindowFullScreenWeb::OnDeinitWi
+   CGUIWindow::OnDeinitWindow(nextWindowID);
+   CServiceBroker::GetWinSystem()->GetGfxContext().SetFullScreenVideo(false);
+ }
++
++void CGUIWindowFullScreenWeb::ToggleOSD()
++{
++  CGUIDialog* osd = CServiceBroker::GetGUI()->GetWindowManager().GetDialog(WINDOW_DIALOG_WEB_OSD);
++  if (!osd)
++    return;
++
++  if (osd->IsDialogRunning())
++    osd->Close();
++  else
++    osd->Open();
++
++  MarkDirtyRegion();
++}
+--- a/xbmc/cores/WebPlayer/GUIWindowFullScreenWeb.h
++++ b/xbmc/cores/WebPlayer/GUIWindowFullScreenWeb.h
+@@ -17,8 +17,9 @@ namespace WEB
+ 
+ /*!
+  * \brief The window shown while the web player is active: the page fills
+- * the screen through the render manager, Kodi's dialogs sit on top, and the
+- * keys and pointer events the keymap does not claim go to the web client.
++ * the screen through the render manager, the web OSD and Kodi's dialogs sit
++ * on top, and the keys and pointer events the keymap does not claim go to
++ * the web client.
+  */
+ class CGUIWindowFullScreenWeb : public CGUIWindow
+ {
+@@ -42,6 +43,9 @@ public:
+ protected:
+   // implementation of CGUIWindow
+   void OnInitWindow() override;
++
++private:
++  void ToggleOSD();
+ };
+ 
+ } // namespace WEB
+--- a/xbmc/guilib/GUIWindowManager.cpp
++++ b/xbmc/guilib/GUIWindowManager.cpp
+@@ -153,6 +153,7 @@ constexpr int MAX_BUFFER_AGE = 10;
+ /* Game related include files */
+ #include "cores/RetroPlayer/guiwindows/GameWindowFullScreen.h"
+ #if defined(HAVE_WAYLAND_SERVER)
++#include "cores/WebPlayer/GUIDialogWebOSD.h"
+ #include "cores/WebPlayer/GUIWindowFullScreenWeb.h"
+ #endif
+ #include "games/agents/windows/GUIAgentWindow.h"
+@@ -376,6 +377,7 @@ void CGUIWindowManager::CreateWindows()
+   Add(new RETRO::CGameWindowFullScreen);
+ #if defined(HAVE_WAYLAND_SERVER)
+   Add(new WEB::CGUIWindowFullScreenWeb);
++  Add(new WEB::CGUIDialogWebOSD);
+ #endif
+ }
+ 
+@@ -510,6 +512,7 @@ bool CGUIWindowManager::DestroyWindows()
+     DestroyWindow(WINDOW_DIALOG_GAME_CHEATS);
+     DestroyWindow(WINDOW_FULLSCREEN_GAME);
+     DestroyWindow(WINDOW_FULLSCREEN_WEB);
++    DestroyWindow(WINDOW_DIALOG_WEB_OSD);
+ 
+     Remove(WINDOW_SETTINGS_SERVICE);
+     Remove(WINDOW_SETTINGS_MYPVR);
+--- a/xbmc/guilib/WindowIDs.dox
++++ b/xbmc/guilib/WindowIDs.dox
+@@ -77,6 +77,7 @@ This page shows the window names, the wi
+ | InfoproviderSettings    | WINDOW_DIALOG_INFOPROVIDER_SETTINGS  | 10158     | DialogSettings.xml                  |                                    |
+ | OSDSubtitleSettings     | WINDOW_DIALOG_SUBTITLE_OSD_SETTINGS  | 10159     | DialogSettings.xml                  |                                    |
+ | BusyDialogNoCancel      | WINDOW_DIALOG_BUSY_NOCANCEL          | 10160     | DialogBusy.xml                      |                                    |
++| WebOSD                  | WINDOW_DIALOG_WEB_OSD                | 10162     | DialogWebOSD.xml                    |                                    |
+ | MusicPlaylist           | WINDOW_MUSIC_PLAYLIST                | 10500     | MyPlaylist.xml                      |                                    |
+ | Music                   | WINDOW_MUSIC_NAV                     | 10502     | MyMusicNav.xml                      |                                    |
+ | MusicPlaylistEditor     | WINDOW_MUSIC_PLAYLIST_EDITOR         | 10503     | MyMusicPlaylistEditor.xml           |                                    |
+--- a/xbmc/guilib/WindowIDs.h
++++ b/xbmc/guilib/WindowIDs.h
+@@ -98,6 +98,7 @@
+ #define WINDOW_DIALOG_INFOPROVIDER_SETTINGS 10158
+ #define WINDOW_DIALOG_SUBTITLE_OSD_SETTINGS  10159
+ #define WINDOW_DIALOG_BUSY_NOCANCEL       10160
++#define WINDOW_DIALOG_WEB_OSD             10162
+ 
+ #define WINDOW_MUSIC_PLAYLIST             10500
+ #define WINDOW_MUSIC_NAV                  10502
+--- a/xbmc/input/WindowTranslator.cpp
++++ b/xbmc/input/WindowTranslator.cpp
+@@ -148,6 +148,7 @@ const CWindowTranslator::WindowMapByName
+ 
+     {"fullscreengame", WINDOW_FULLSCREEN_GAME},
+     {"fullscreenweb", WINDOW_FULLSCREEN_WEB},
++    {"webosd", WINDOW_DIALOG_WEB_OSD},
+     {"visualisation", WINDOW_VISUALISATION},
+     {"slideshow", WINDOW_SLIDESHOW},
+     {"weather", WINDOW_WEATHER},

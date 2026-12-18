@@ -1,0 +1,246 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Daniel Golle <daniel@makrotopia.org>
+Date: Mon, 7 Dec 2026 17:23:04 +0000
+Subject: [PATCH] powermanagement: power off and reboot through procd over ubus
+
+On OpenWrt procd's system object offers reboot and poweroff, which an
+ACL can grant to the kodi user alone. CUbusPowerSyscall calls them on
+Kodi's ubus connection; the connection is stopped after the power
+request, so the call reaches procd, which then stops Kodi with the
+other services. Kodi offers each of them while the object's signature,
+which ubusd filters through the ACL, lists it. Each signature is
+reported once through OnCapabilitiesChanged() with the capabilities it
+carries, and a report still pending when the object goes away is
+dropped. The backend is selected whenever Kodi is built with ubus,
+after the D-Bus backends and ahead of the commands of
+advancedsettings.xml, as the D-Bus backends are.
+
+Signed-off-by: Daniel Golle <daniel@makrotopia.org>
+---
+ .../linux/powermanagement/CMakeLists.txt      |   5 +
+ .../powermanagement/LinuxPowerSyscall.cpp     |  12 ++
+ .../powermanagement/UbusPowerSyscall.cpp      | 109 ++++++++++++++++++
+ .../linux/powermanagement/UbusPowerSyscall.h  |  62 ++++++++++
+ 4 files changed, 188 insertions(+)
+ create mode 100644 xbmc/platform/linux/powermanagement/UbusPowerSyscall.cpp
+ create mode 100644 xbmc/platform/linux/powermanagement/UbusPowerSyscall.h
+
+--- a/xbmc/platform/linux/powermanagement/CMakeLists.txt
++++ b/xbmc/platform/linux/powermanagement/CMakeLists.txt
+@@ -14,6 +14,11 @@ if(TARGET ${APP_NAME_LC}::DBus)
+                       UPowerSyscall.h)
+ endif()
+ 
++if(TARGET ${APP_NAME_LC}::Ubus)
++  list(APPEND SOURCES UbusPowerSyscall.cpp)
++  list(APPEND HEADERS UbusPowerSyscall.h)
++endif()
++
+ if (TARGET_WEBOS)
+   list(APPEND SOURCES LunaPowerManagement.cpp)
+   list(APPEND HEADERS LunaPowerManagement.h)
+--- a/xbmc/platform/linux/powermanagement/LinuxPowerSyscall.cpp
++++ b/xbmc/platform/linux/powermanagement/LinuxPowerSyscall.cpp
+@@ -15,6 +15,13 @@
+ #include "LogindUPowerSyscall.h"
+ #include "UPowerSyscall.h"
+ #endif // HAS_DBUS
++#if defined(HAS_UBUS)
++#include "ServiceBroker.h"
++#include "UbusPowerSyscall.h"
++#include "platform/Platform.h"
++
++#include "platform/linux/UbusConnection.h"
++#endif // HAS_UBUS
+ 
+ #include <functional>
+ #include <list>
+@@ -55,6 +62,11 @@ IPowerSyscall* CLinuxPowerSyscall::Creat
+     return bestPowerManager.release();
+ #endif // HAS_DBUS
+ 
++#if defined(HAS_UBUS)
++  if (auto ubus = CServiceBroker::GetPlatform().GetComponent<KODI::UBUS::CUbusConnection>())
++    return new CUbusPowerSyscall(std::move(ubus));
++#endif // HAS_UBUS
++
+   // Try CustomPowerSyscall as a fallback before the do-nothing FallbackPowerSyscall
+   if (CCustomPowerSyscall::HasCustomCommands())
+     return new CCustomPowerSyscall();
+--- /dev/null
++++ b/xbmc/platform/linux/powermanagement/UbusPowerSyscall.cpp
+@@ -0,0 +1,109 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "UbusPowerSyscall.h"
++
++#include "utils/log.h"
++
++#include "platform/linux/UbusConnection.h"
++
++#include <mutex>
++#include <string>
++#include <utility>
++
++#include <libubus.h>
++
++using namespace KODI::UBUS;
++
++namespace
++{
++
++bool MethodOffered(blob_attr* signature, const std::string& method)
++{
++  blob_attr* attr;
++  size_t rem;
++
++  blob_for_each_attr(attr, signature, rem)
++  {
++    if (method == blobmsg_name(attr))
++      return true;
++  }
++  return false;
++}
++
++} // namespace
++
++CUbusPowerSyscall::CUbusPowerSyscall(std::shared_ptr<CUbusConnection> connection)
++  : m_connection(std::move(connection))
++{
++  CLog::Log(LOGINFO, "Selected ubus as PowerSyscall");
++
++  m_watch = m_connection->Watch("system", [this](blob_attr* signature) { OnSystem(signature); });
++}
++
++CUbusPowerSyscall::~CUbusPowerSyscall()
++{
++  m_connection->Remove(m_watch);
++}
++
++bool CUbusPowerSyscall::Powerdown()
++{
++  return SystemCall("poweroff");
++}
++
++bool CUbusPowerSyscall::Reboot()
++{
++  return SystemCall("reboot");
++}
++
++bool CUbusPowerSyscall::SystemCall(const char* method)
++{
++  return m_connection->Invoke("system", method, nullptr,
++                              [name = std::string(method)](int status, blob_attr*)
++                              {
++                                if (status)
++                                  CLog::Log(LOGERROR, "CUbusPowerSyscall: system {} failed: {}",
++                                            name, ubus_strerror(status));
++                              });
++}
++
++void CUbusPowerSyscall::OnSystem(blob_attr* signature)
++{
++  PowerCapabilities offered;
++  offered.powerdown = MethodOffered(signature, "poweroff");
++  offered.reboot = MethodOffered(signature, "reboot");
++  m_canPowerdown = offered.powerdown;
++  m_canReboot = offered.reboot;
++
++  std::unique_lock lock(m_reportLock);
++  m_report.reset();
++  if (signature)
++    m_report = offered;
++  lock.unlock();
++
++  if (!signature)
++  {
++    CLog::Log(LOGINFO, "CUbusPowerSyscall: system is gone");
++    return;
++  }
++
++  CLog::Log(LOGINFO, "CUbusPowerSyscall: system offers poweroff: {}, reboot: {}", offered.powerdown,
++            offered.reboot);
++}
++
++bool CUbusPowerSyscall::PumpPowerEvents(IPowerEventsCallback* callback)
++{
++  std::unique_lock lock(m_reportLock);
++  const std::optional<PowerCapabilities> report = std::exchange(m_report, std::nullopt);
++  lock.unlock();
++
++  if (report)
++    callback->OnCapabilitiesChanged(*report);
++
++  return CPowerSyscallWithoutEvents::PumpPowerEvents(callback) || report;
++}
+--- /dev/null
++++ b/xbmc/platform/linux/powermanagement/UbusPowerSyscall.h
+@@ -0,0 +1,62 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "powermanagement/IPowerSyscall.h"
++#include "threads/CriticalSection.h"
++
++#include <atomic>
++#include <memory>
++#include <optional>
++
++struct blob_attr;
++
++namespace KODI
++{
++namespace UBUS
++{
++class CUbusConnection;
++} // namespace UBUS
++} // namespace KODI
++
++/*!
++ * \brief Power management through procd's system object on OpenWrt. Kodi
++ * offers what that object offers to it under the ubus ACL.
++ */
++class CUbusPowerSyscall : public CPowerSyscallWithoutEvents
++{
++public:
++  explicit CUbusPowerSyscall(std::shared_ptr<KODI::UBUS::CUbusConnection> connection);
++  ~CUbusPowerSyscall() override;
++
++  bool Powerdown() override;
++  bool Suspend() override { return false; }
++  bool Hibernate() override { return false; }
++  bool Reboot() override;
++
++  bool CanPowerdown() override { return m_canPowerdown; }
++  bool CanSuspend() override { return false; }
++  bool CanHibernate() override { return false; }
++  bool CanReboot() override { return m_canReboot; }
++  int BatteryLevel() override { return 0; }
++
++  bool PumpPowerEvents(IPowerEventsCallback* callback) override;
++
++private:
++  bool SystemCall(const char* method);
++  void OnSystem(blob_attr* signature);
++
++  const std::shared_ptr<KODI::UBUS::CUbusConnection> m_connection;
++  std::atomic<bool> m_canPowerdown{false};
++  std::atomic<bool> m_canReboot{false};
++  unsigned int m_watch{0};
++
++  CCriticalSection m_reportLock;
++  std::optional<PowerCapabilities> m_report;
++};

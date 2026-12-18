@@ -1,0 +1,69 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Daniel Golle <daniel@makrotopia.org>
+Date: Mon, 7 Dec 2026 17:03:41 +0000
+Subject: [PATCH] cmake: find libubus and libubox
+
+On OpenWrt the system is spoken to over ubus: procd offers reboot,
+power off and suspend there, and other services reach Kodi the same
+way. FindUbus looks up libubus and the libubox it is built on by header
+and library name, since ubus ships no pkg-config file, and defines
+HAS_UBUS for the code that uses them. The dependency is optional, so a
+build on a system that has no ubus is the build it was before.
+
+Signed-off-by: Daniel Golle <daniel@makrotopia.org>
+---
+ CMakeLists.txt               |  1 +
+ cmake/modules/FindUbus.cmake | 37 ++++++++++++++++++++++++++++++++++++
+ 2 files changed, 38 insertions(+)
+ create mode 100644 cmake/modules/FindUbus.cmake
+
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -288,6 +288,7 @@ set(optional_deps Alsa>=1.0.27
+                   Python
+                   SmbClient
+                   Sndio
++                  Ubus
+                   UDEV
+                   Udfread
+                   UplinkDNS
+--- /dev/null
++++ b/cmake/modules/FindUbus.cmake
+@@ -0,0 +1,37 @@
++#.rst:
++# FindUbus
++# --------
++# Finds libubus, the client library of OpenWrt's ubus, and the libubox it
++# builds on
++#
++# This will define the following target:
++#
++#   ${APP_NAME_LC}::Ubus - The ubus client library
++
++if(NOT TARGET ${APP_NAME_LC}::${CMAKE_FIND_PACKAGE_NAME})
++  find_path(UBUS_INCLUDE_DIR NAMES libubus.h)
++  find_library(UBUS_LIBRARY NAMES ubus)
++
++  find_path(UBOX_INCLUDE_DIR NAMES libubox/blobmsg.h)
++  find_library(UBOX_LIBRARY NAMES ubox)
++
++  if(NOT VERBOSE_FIND)
++    set(${CMAKE_FIND_PACKAGE_NAME}_FIND_QUIETLY TRUE)
++  endif()
++
++  include(FindPackageHandleStandardArgs)
++  find_package_handle_standard_args(Ubus
++                                    REQUIRED_VARS UBUS_LIBRARY UBUS_INCLUDE_DIR
++                                                  UBOX_LIBRARY UBOX_INCLUDE_DIR)
++
++  if(UBUS_FOUND)
++    add_library(${APP_NAME_LC}::${CMAKE_FIND_PACKAGE_NAME} UNKNOWN IMPORTED)
++    set_target_properties(${APP_NAME_LC}::${CMAKE_FIND_PACKAGE_NAME} PROPERTIES
++                                                                     IMPORTED_LOCATION "${UBUS_LIBRARY}"
++                                                                     INTERFACE_INCLUDE_DIRECTORIES "${UBUS_INCLUDE_DIR};${UBOX_INCLUDE_DIR}"
++                                                                     INTERFACE_LINK_LIBRARIES "${UBOX_LIBRARY}"
++                                                                     INTERFACE_COMPILE_DEFINITIONS HAS_UBUS)
++  endif()
++
++  mark_as_advanced(UBUS_INCLUDE_DIR UBUS_LIBRARY UBOX_INCLUDE_DIR UBOX_LIBRARY)
++endif()

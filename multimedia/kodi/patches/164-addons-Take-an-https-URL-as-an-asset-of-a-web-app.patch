@@ -1,0 +1,171 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Daniel Golle <daniel@makrotopia.org>
+Date: Tue, 3 Nov 2026 17:07:13 +0000
+Subject: [PATCH] [addons] Take an https URL as an asset of a web app
+
+An asset in the manifest of a web app, the icon, fanart, a banner, a
+clear logo, a thumb or a screenshot, may be an https URL, which Kodi
+uses as it is, so that a web app can point at the art its service
+already hosts. Any other asset of a web app, and every asset of an
+add-on of another type, is a file below the add-on's path.
+
+Signed-off-by: Daniel Golle <daniel@makrotopia.org>
+---
+ xbmc/addons/addoninfo/AddonInfoBuilder.cpp | 37 ++++++++++---
+ xbmc/addons/test/TestAddonInfoBuilder.cpp  | 60 ++++++++++++++++++++++
+ 2 files changed, 91 insertions(+), 6 deletions(-)
+
+--- a/xbmc/addons/addoninfo/AddonInfoBuilder.cpp
++++ b/xbmc/addons/addoninfo/AddonInfoBuilder.cpp
+@@ -45,6 +45,25 @@ std::string GetSharedLibraryNameRegexPat
+   // linux is different and has the version number after the suffix
+   return "^.*" + suffix + R"(\.?\d*\.?\d*\.?\d*$)";
+ }
++
++bool IsWebApp(const tinyxml2::XMLElement* addon)
++{
++  for (const auto* extension = addon->FirstChildElement("extension"); extension != nullptr;
++       extension = extension->NextSiblingElement("extension"))
++  {
++    const std::string point = StringUtils::CreateFromCString(extension->Attribute("point"));
++    if (ADDON::CAddonInfo::TranslateType(point) == ADDON::AddonType::WEBAPP)
++      return true;
++  }
++  return false;
++}
++
++std::string GetAssetPath(const std::string& basePath, const std::string& asset, bool mayBeRemote)
++{
++  if (mayBeRemote && URIUtils::IsProtocol(asset, "https"))
++    return asset;
++  return URIUtils::AddFileToFolder(basePath, asset);
++}
+ }
+ 
+ namespace ADDON
+@@ -398,6 +417,8 @@ bool CAddonInfoBuilder::ParseXML(const A
+ 
+   addon->m_profilePath = StringUtils::Format("special://profile/addon_data/{}/", addon->m_id);
+ 
++  const bool remoteAssets = IsWebApp(element);
++
+   /*
+    * Parse addon.xml:
+    * <extension>
+@@ -451,33 +472,37 @@ bool CAddonInfoBuilder::ParseXML(const A
+           if (value == "icon")
+           {
+             if (elementsAssets->GetText() != nullptr)
+-              addon->m_icon = URIUtils::AddFileToFolder(assetBasePath, elementsAssets->GetText());
++              addon->m_icon = GetAssetPath(assetBasePath, elementsAssets->GetText(), remoteAssets);
+           }
+           else if (value == "screenshot")
+           {
+             if (elementsAssets->GetText() != nullptr)
+-              addon->m_screenshots.emplace_back(URIUtils::AddFileToFolder(assetBasePath, elementsAssets->GetText()));
++              addon->m_screenshots.emplace_back(
++                  GetAssetPath(assetBasePath, elementsAssets->GetText(), remoteAssets));
+           }
+           else if (value == "fanart")
+           {
+             if (elementsAssets->GetText() != nullptr)
+-              addon->m_art[value] = URIUtils::AddFileToFolder(assetBasePath, elementsAssets->GetText());
++              addon->m_art[value] =
++                  GetAssetPath(assetBasePath, elementsAssets->GetText(), remoteAssets);
+           }
+           else if (value == "banner")
+           {
+             if (elementsAssets->GetText() != nullptr)
+-              addon->m_art[value] = URIUtils::AddFileToFolder(assetBasePath, elementsAssets->GetText());
++              addon->m_art[value] =
++                  GetAssetPath(assetBasePath, elementsAssets->GetText(), remoteAssets);
+           }
+           else if (value == "clearlogo")
+           {
+             if (elementsAssets->GetText() != nullptr)
+-              addon->m_art[value] = URIUtils::AddFileToFolder(assetBasePath, elementsAssets->GetText());
++              addon->m_art[value] =
++                  GetAssetPath(assetBasePath, elementsAssets->GetText(), remoteAssets);
+           }
+           else if (value == "thumb")
+           {
+             if (elementsAssets->GetText() != nullptr)
+               addon->m_art[value] =
+-                  URIUtils::AddFileToFolder(assetBasePath, elementsAssets->GetText());
++                  GetAssetPath(assetBasePath, elementsAssets->GetText(), remoteAssets);
+           }
+         }
+       }
+--- a/xbmc/addons/test/TestAddonInfoBuilder.cpp
++++ b/xbmc/addons/test/TestAddonInfoBuilder.cpp
+@@ -72,6 +72,33 @@ AddonInfoPtr GenerateWithLibrary(const s
+   EXPECT_TRUE(doc.Parse(xml));
+   return CAddonInfoBuilder::Generate(doc.RootElement(), RepositoryDirInfo{});
+ }
++
++AddonInfoPtr GenerateWithAssets(const std::string& extension, const std::string& asset)
++{
++  const std::string xml = R"xml(
++<addon id="assets.test"
++       name="Test"
++       version="1.0.0"
++       provider-name="Team Kodi">
++  )xml" + extension + R"xml(
++  <extension point="kodi.addon.metadata">
++    <assets>
++      <icon>)xml" + asset +
++                          R"xml(</icon>
++      <fanart>)xml" + asset +
++                          R"xml(</fanart>
++      <screenshot>)xml" + asset +
++                          R"xml(</screenshot>
++    </assets>
++    <platform>all</platform>
++  </extension>
++</addon>
++)xml";
++
++  CXBMCTinyXML2 doc;
++  EXPECT_TRUE(doc.Parse(xml));
++  return CAddonInfoBuilder::Generate(doc.RootElement(), RepositoryDirInfo{});
++}
+ } // namespace
+ 
+ class TestAddonInfoBuilder : public ::testing::Test
+@@ -225,3 +252,36 @@ TEST_F(TestAddonInfoBuilder, TestGenerat
+   ASSERT_NE(info, addon->ExtraInfo().end());
+   EXPECT_EQ(info->second, "marsian");
+ }
++
++TEST_F(TestAddonInfoBuilder, AWebAppMayNameAnHttpsUrlAsAnAsset)
++{
++  const std::string webApp = R"xml(<extension point="kodi.webapp"/>)xml";
++  const std::string url = "https://example.com/art.png";
++
++  AddonInfoPtr addon = GenerateWithAssets(webApp, url);
++  ASSERT_NE(nullptr, addon);
++  EXPECT_EQ(url, addon->Icon());
++  EXPECT_EQ(url, addon->Art().at("fanart"));
++  ASSERT_EQ(1u, addon->Screenshots().size());
++  EXPECT_EQ(url, addon->Screenshots()[0]);
++
++  addon = GenerateWithAssets(webApp, "http://example.com/art.png");
++  ASSERT_NE(nullptr, addon);
++  EXPECT_EQ("assets.test/http://example.com/art.png", addon->Icon());
++
++  addon = GenerateWithAssets(webApp, "resources/art.png");
++  ASSERT_NE(nullptr, addon);
++  EXPECT_EQ("assets.test/resources/art.png", addon->Icon());
++}
++
++TEST_F(TestAddonInfoBuilder, AnAssetOfAnyOtherAddonIsAFileOfTheAddon)
++{
++  const std::string plugin = R"xml(<extension point="xbmc.python.pluginsource"/>)xml";
++
++  const AddonInfoPtr addon = GenerateWithAssets(plugin, "https://example.com/art.png");
++  ASSERT_NE(nullptr, addon);
++  EXPECT_EQ("assets.test/https://example.com/art.png", addon->Icon());
++  EXPECT_EQ("assets.test/https://example.com/art.png", addon->Art().at("fanart"));
++  ASSERT_EQ(1u, addon->Screenshots().size());
++  EXPECT_EQ("assets.test/https://example.com/art.png", addon->Screenshots()[0]);
++}

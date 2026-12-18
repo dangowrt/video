@@ -1,0 +1,174 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Daniel Golle <daniel@makrotopia.org>
+Date: Sun, 8 Nov 2026 23:42:30 +0000
+Subject: [PATCH] WebPlayer: let each web app allow software video decoding
+
+Web apps choose among the video codecs the browser offers, and the
+browser offers every codec a decoder handles, software decoders
+included. On a Raspberry Pi 4 YouTube thus picks VP9, which only a
+software decoder handles, and plays HD video at a fraction of its
+frame rate, although the hardware decodes H.264.
+
+Kodi gives every web app the setting "Allow software decoding", off by
+default, and passes it to the browser with the
+set_software_video_decoding event of kodi_web_v1. Off, the browser
+offers only the codecs it decodes in hardware; video that a DRM module
+decodes itself is not affected. Kodi sends the setting when it
+configures a view and when it shows a view again, so that a changed
+setting applies from the view's next navigation.
+
+Signed-off-by: Daniel Golle <daniel@makrotopia.org>
+---
+ .../resources/strings.po                      | 26 ++++++++++++++++++-
+ system/settings/webapp.xml                    |  9 +++++++
+ xbmc/cores/WebPlayer/IWebHost.h               |  1 +
+ xbmc/cores/WebPlayer/WebClientManager.cpp     | 14 ++++++++++
+ xbmc/cores/WebPlayer/WebClientManager.h       |  1 +
+ .../WebPlayer/test/TestWebClientManager.cpp   |  1 +
+ .../WebPlayer/wayland/WebHostWayland.cpp      |  5 ++++
+ xbmc/cores/WebPlayer/wayland/WebHostWayland.h |  1 +
+ 8 files changed, 57 insertions(+), 1 deletion(-)
+
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -26018,7 +26018,31 @@ msgctxt "#40260"
+ msgid "The web app's file {0:s} is missing or cannot be used."
+ msgstr ""
+ 
+-#empty strings from id 40261 to 40273
++#. Label of the category of the video settings Kodi gives every web app
++#: system/settings/webapp.xml
++msgctxt "#40261"
++msgid "Video"
++msgstr ""
++
++#. Help text of the category of the video settings Kodi gives every web app
++#: system/settings/webapp.xml
++msgctxt "#40262"
++msgid "How the app plays video."
++msgstr ""
++
++#. Label of the setting that lets a web app play video decoded in software
++#: system/settings/webapp.xml
++msgctxt "#40263"
++msgid "Allow software decoding"
++msgstr ""
++
++#. Help text of the setting that lets a web app play video decoded in software
++#: system/settings/webapp.xml
++msgctxt "#40264"
++msgid "Let the app play video that only a software decoder can decode. Off offers the app only the codecs the hardware decodes, so that an app choosing among several picks one of those; on most devices software decoding cannot keep up with high definition video. Video that a DRM module such as Widevine decodes itself is not affected."
++msgstr ""
++
++#empty strings from id 40265 to 40273
+ 
+ #. Notification text when the web client could not be started
+ #: xbmc/cores/WebPlayer/WebClientManager.cpp
+--- a/system/settings/webapp.xml
++++ b/system/settings/webapp.xml
+@@ -13,5 +13,14 @@
+         </setting>
+       </group>
+     </category>
++    <category id="video" label="40261" help="40262">
++      <group id="1">
++        <setting id="softwarevideodecoding" type="boolean" label="40263" help="40264">
++          <level>2</level>
++          <default>false</default>
++          <control type="toggle" />
++        </setting>
++      </group>
++    </category>
+   </section>
+ </settings>
+--- a/xbmc/cores/WebPlayer/IWebHost.h
++++ b/xbmc/cores/WebPlayer/IWebHost.h
+@@ -250,6 +250,7 @@ public:
+   // configuration of a view before it loads its first page
+   virtual void SetUserAgent(const std::string& profile, const std::string& userAgent) = 0;
+   virtual void SetViewport(const std::string& profile, uint32_t width, uint32_t height) = 0;
++  virtual void SetSoftwareVideoDecoding(const std::string& profile, bool allowed) = 0;
+ 
+   /*!
+    * \brief Give a view a script or filter; false if the file could not be
+--- a/xbmc/cores/WebPlayer/WebClientManager.cpp
++++ b/xbmc/cores/WebPlayer/WebClientManager.cpp
+@@ -596,6 +596,7 @@ bool CWebClientManager::RequestView(cons
+   const auto view = m_views.find(profile);
+   if (view != m_views.end() && view->second && m_uplinks[profile] == uplink)
+   {
++    SendSoftwareVideoDecoding(profile);
+     lock.unlock();
+     observer.OnWebViewAvailable(profile);
+     return true;
+@@ -858,6 +859,17 @@ std::string CWebClientManager::UplinkOf(
+   return addon->GetSetting("uplinkaddress");
+ }
+ 
++void CWebClientManager::SendSoftwareVideoDecoding(const std::string& profile)
++{
++  ADDON::AddonPtr addon;
++  bool allowed = false;
++  if (CServiceBroker::GetAddonMgr().GetAddon(profile, addon, ADDON::AddonType::WEBAPP,
++                                             ADDON::OnlyEnabled::CHOICE_YES) &&
++      addon->GetSettingBool("softwarevideodecoding", allowed))
++    m_host->SetSoftwareVideoDecoding(profile, allowed);
++}
++
++// m_lock held
+ bool CWebClientManager::ConfigureViewFromAddon(const std::string& profile, std::string& failed)
+ {
+   ADDON::AddonPtr addon;
+@@ -879,6 +891,8 @@ bool CWebClientManager::ConfigureViewFro
+   if (!userAgent.empty())
+     m_host->SetUserAgent(profile, userAgent);
+ 
++  SendSoftwareVideoDecoding(profile);
++
+   std::vector<WebAppFile> files;
+   if (!WebAppFilesOf(*m_host, addon, *type, files, failed))
+     return false;
+--- a/xbmc/cores/WebPlayer/WebClientManager.h
++++ b/xbmc/cores/WebPlayer/WebClientManager.h
+@@ -251,6 +251,7 @@ private:
+   bool ConfigureView(const std::string& profile, bool webApp, std::string& failed);
+   bool ConfigureViewFromAddon(const std::string& profile, std::string& failed);
+   std::string UplinkOf(const std::string& profile) const;
++  void SendSoftwareVideoDecoding(const std::string& profile);
+   bool SendProfileFiles(const std::string& profile,
+                         const std::string& path,
+                         const std::string& extension,
+--- a/xbmc/cores/WebPlayer/test/TestWebClientManager.cpp
++++ b/xbmc/cores/WebPlayer/test/TestWebClientManager.cpp
+@@ -57,6 +57,7 @@ public:
+   void CloseView(const std::string&) override {}
+   void SetUserAgent(const std::string&, const std::string&) override {}
+   void SetViewport(const std::string&, uint32_t, uint32_t) override {}
++  void SetSoftwareVideoDecoding(const std::string&, bool) override {}
+   bool AddUserScript(const std::string&, const std::string& name, const std::string&) override
+   {
+     scripts.push_back(name);
+--- a/xbmc/cores/WebPlayer/wayland/WebHostWayland.cpp
++++ b/xbmc/cores/WebPlayer/wayland/WebHostWayland.cpp
+@@ -412,6 +412,11 @@ void CWebHostWayland::SetViewport(const
+   m_host->WebViewSetViewport(profile, width, height);
+ }
+ 
++void CWebHostWayland::SetSoftwareVideoDecoding(const std::string& profile, bool allowed)
++{
++  m_host->WebViewSetSoftwareVideoDecoding(profile, allowed);
++}
++
+ bool CWebHostWayland::AddUserScript(const std::string& profile,
+                                     const std::string& name,
+                                     const std::string& path)
+--- a/xbmc/cores/WebPlayer/wayland/WebHostWayland.h
++++ b/xbmc/cores/WebPlayer/wayland/WebHostWayland.h
+@@ -49,6 +49,7 @@ public:
+   void CloseView(const std::string& profile) override;
+   void SetUserAgent(const std::string& profile, const std::string& userAgent) override;
+   void SetViewport(const std::string& profile, uint32_t width, uint32_t height) override;
++  void SetSoftwareVideoDecoding(const std::string& profile, bool allowed) override;
+   bool AddUserScript(const std::string& profile,
+                      const std::string& name,
+                      const std::string& path) override;

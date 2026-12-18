@@ -1,0 +1,134 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Daniel Golle <daniel@makrotopia.org>
+Date: Tue, 3 Nov 2026 17:07:13 +0000
+Subject: [PATCH] [addons] Add the kodi.webapp add-on type
+
+kodi.webapp is the extension point of web apps: add-ons without code
+whose manifest describes a web page made for TV sets, the form in which
+streaming services and broadcasters increasingly offer their catalogue.
+Kodi installs, lists and updates them as "Web apps" like add-ons of any
+other type. The schema of the extension point, webapp.xsd, lists what
+Kodi reads from a web app's manifest.
+
+Signed-off-by: Daniel Golle <daniel@makrotopia.org>
+---
+ addons/kodi.webapp/addon.xml                       |  8 ++++++++
+ addons/kodi.webapp/webapp.xsd                      | 14 ++++++++++++++
+ .../resource.language.en_gb/resources/strings.po   | 12 +++++++++++-
+ cmake/installdata/common/addons.txt                |  1 +
+ system/addon-manifest.xml                          |  1 +
+ xbmc/addons/AddonBuilder.cpp                       |  1 +
+ xbmc/addons/addoninfo/AddonInfo.cpp                |  3 ++-
+ xbmc/addons/addoninfo/AddonType.h                  |  1 +
+ 8 files changed, 39 insertions(+), 2 deletions(-)
+ create mode 100644 addons/kodi.webapp/addon.xml
+ create mode 100644 addons/kodi.webapp/webapp.xsd
+
+--- /dev/null
++++ b/addons/kodi.webapp/addon.xml
+@@ -0,0 +1,8 @@
++<?xml version="1.0" encoding="UTF-8"?>
++<addon id="kodi.webapp" version="1.0.0" provider-name="Team Kodi">
++  <backwards-compatibility abi="1.0.0"/>
++  <requires>
++    <import addon="xbmc.core" version="0.1.0"/>
++  </requires>
++  <extension-point id="webapp" schema="webapp.xsd"/>
++</addon>
+--- /dev/null
++++ b/addons/kodi.webapp/webapp.xsd
+@@ -0,0 +1,14 @@
++<?xml version="1.0" encoding="UTF-8"?>
++<!DOCTYPE schema PUBLIC "-//W3C//DTD XMLSCHEMA 200102//EN" "http://www.w3.org/2001/XMLSchema.dtd">
++<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
++  <xs:element name="extension">
++    <xs:complexType>
++      <xs:attribute name="point" type="simpleIdentifier" use="required"/>
++    </xs:complexType>
++  </xs:element>
++  <xs:simpleType name="simpleIdentifier">
++    <xs:restriction base="xs:string">
++      <xs:pattern value="kodi\.webapp"/>
++    </xs:restriction>
++  </xs:simpleType>
++</xs:schema>
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -25850,7 +25850,17 @@ msgctxt "#40230"
+ msgid "Turn on to show individual versions in the movies view, turn off to group them"
+ msgstr ""
+ 
+-#empty strings from id 40231 to 40399
++#empty strings from id 40231 to 40232
++
++#empty strings from id 40233 to 40242
++
++#. Add-on type: a web application shown through Kodi's web view
++#: xbmc/addons/addoninfo/AddonInfo.cpp
++msgctxt "#40243"
++msgid "Web apps"
++msgstr ""
++
++#empty strings from id 40244 to 40399
+ 
+ # Video versions
+ 
+--- a/cmake/installdata/common/addons.txt
++++ b/cmake/installdata/common/addons.txt
+@@ -11,6 +11,7 @@ addons/kodi.inputstream/*
+ addons/kodi.peripheral/*
+ addons/kodi.resource/*
+ addons/kodi.vfs/*
++addons/kodi.webapp/*
+ addons/metadata.album.universal/*
+ addons/metadata.artists.universal/*
+ addons/metadata.common.allmusic.com/*
+--- a/system/addon-manifest.xml
++++ b/system/addon-manifest.xml
+@@ -25,6 +25,7 @@
+   <addon>kodi.binary.instance.videocodec</addon>
+   <addon>kodi.binary.instance.visualization</addon>
+   <addon>kodi.resource</addon>
++  <addon>kodi.webapp</addon>
+   <addon>metadata.album.universal</addon>
+   <addon>metadata.artists.universal</addon>
+   <addon>metadata.common.allmusic.com</addon>
+--- a/xbmc/addons/AddonBuilder.cpp
++++ b/xbmc/addons/AddonBuilder.cpp
+@@ -85,6 +85,7 @@ AddonPtr CAddonBuilder::Generate(const A
+     case AddonType::SCRIPT_MODULE:
+     case AddonType::SUBTITLE_MODULE:
+     case AddonType::SCRIPT_WEATHER:
++    case AddonType::WEBAPP:
+       return std::make_shared<CAddon>(info, type);
+     case AddonType::WEB_INTERFACE:
+       return std::make_shared<CWebinterface>(info);
+--- a/xbmc/addons/addoninfo/AddonInfo.cpp
++++ b/xbmc/addons/addoninfo/AddonInfo.cpp
+@@ -39,7 +39,7 @@ struct TypeMapping
+ };
+ 
+ // clang-format off
+-static constexpr const std::array<TypeMapping, 42> types =
++static constexpr const std::array<TypeMapping, 43> types =
+   {{
+    {"unknown",                           "", AddonType::UNKNOWN,                 0, AddonInstanceSupport::SUPPORT_NONE,      "" },
+    {"xbmc.metadata.scraper.albums",      "", AddonType::SCRAPER_ALBUMS,      24016, AddonInstanceSupport::SUPPORT_NONE,      "DefaultAddonAlbumInfo.png" },
+@@ -83,6 +83,7 @@ static constexpr const std::array<TypeMa
+    {"kodi.inputstream",                  "", AddonType::INPUTSTREAM,         24048, AddonInstanceSupport::SUPPORT_MANDATORY, "DefaultAddonInputstream.png" },
+    {"kodi.vfs",                          "", AddonType::VFS,                 39013, AddonInstanceSupport::SUPPORT_MANDATORY, "DefaultAddonVfs.png" },
+    {"kodi.imagedecoder",                 "", AddonType::IMAGEDECODER,        39015, AddonInstanceSupport::SUPPORT_MANDATORY, "DefaultAddonImageDecoder.png" },
++   {"kodi.webapp",                       "", AddonType::WEBAPP,              40243, AddonInstanceSupport::SUPPORT_NONE,      "DefaultAddonWebSkin.png" },
+   }};
+ // clang-format on
+ 
+--- a/xbmc/addons/addoninfo/AddonType.h
++++ b/xbmc/addons/addoninfo/AddonType.h
+@@ -56,6 +56,7 @@ enum class AddonType
+   SCRIPT_MODULE,
+   GAME_CONTROLLER,
+   VIDEOCODEC,
++  WEBAPP,
+ 
+   /**
+     * @brief virtual addon types

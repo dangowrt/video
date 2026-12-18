@@ -1,0 +1,2573 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Daniel Golle <daniel@makrotopia.org>
+Date: Tue, 3 Nov 2026 17:07:13 +0000
+Subject: [PATCH] [WebPlayer] Run a web client behind a web host interface
+
+IWebHost is what Kodi knows of a web browser: it starts and stops the
+browser, opens, configures and navigates views and hands over their
+frames, and IWebHostObserver reports what the browser and its views do.
+CWebClientManager runs a host where web.enabled allows it, and through
+it the browser web.clientcommand names, started with Kodi as web.preload
+asks when a web app is enabled. CWebHostWayland is the host of Linux: it
+runs the Wayland host with the browser as its client, speaks kodi_web_v1
+with it and passes on the dmabufs a view commits as DRM PRIME pictures,
+which the GBM and Wayland windowing show.
+
+A view shows the pages of one profile and lives as long as the request
+for it. Before it is handed out it gets the user agent, viewport, user
+scripts and content filters the manifest of its web app names; a view
+that cannot get one of its files is handed to nobody. A browser that
+exits on its own ends its web app with a message and stays down until
+the next request for a view. CWebClientManager::StartHost() runs the
+manager on a host it is given, which is how the tests run it.
+
+Signed-off-by: Daniel Golle <daniel@makrotopia.org>
+---
+ addons/kodi.webapp/webapp.xsd                 |  19 +
+ .../resources/strings.po                      |  94 ++-
+ .../optional/common/waylandserver.txt         |   2 +
+ system/settings/settings.xml                  |  35 +
+ xbmc/GUIInfoManager.cpp                       |  11 +-
+ xbmc/LangInfo.cpp                             |  17 +
+ xbmc/LangInfo.h                               |   6 +
+ xbmc/application/Application.cpp              |  14 +
+ xbmc/cores/WebPlayer/CMakeLists.txt           |   9 +
+ xbmc/cores/WebPlayer/IWebHost.h               | 170 ++++
+ xbmc/cores/WebPlayer/WebApp.h                 |  52 ++
+ xbmc/cores/WebPlayer/WebClientManager.cpp     | 774 ++++++++++++++++++
+ xbmc/cores/WebPlayer/WebClientManager.h       | 221 +++++
+ xbmc/cores/WebPlayer/wayland/CMakeLists.txt   |  15 +
+ .../WebPlayer/wayland/WebHostWayland.cpp      | 446 ++++++++++
+ xbmc/cores/WebPlayer/wayland/WebHostWayland.h | 103 +++
+ .../WebPlayer/wayland/WebVideoBuffer.cpp      | 112 +++
+ xbmc/cores/WebPlayer/wayland/WebVideoBuffer.h |  68 ++
+ .../WebPlayer/wayland/test/CMakeLists.txt     |   4 +
+ .../wayland/test/TestWebHostWayland.cpp       | 123 +++
+ xbmc/guilib/guiinfo/GUIInfoLabels.h           |   2 +-
+ xbmc/guilib/guiinfo/SystemGUIInfo.cpp         |   4 +
+ xbmc/settings/SettingConditions.cpp           |   3 +
+ xbmc/settings/Settings.h                      |   4 +
+ 24 files changed, 2304 insertions(+), 4 deletions(-)
+ create mode 100644 xbmc/cores/WebPlayer/CMakeLists.txt
+ create mode 100644 xbmc/cores/WebPlayer/IWebHost.h
+ create mode 100644 xbmc/cores/WebPlayer/WebApp.h
+ create mode 100644 xbmc/cores/WebPlayer/WebClientManager.cpp
+ create mode 100644 xbmc/cores/WebPlayer/WebClientManager.h
+ create mode 100644 xbmc/cores/WebPlayer/wayland/CMakeLists.txt
+ create mode 100644 xbmc/cores/WebPlayer/wayland/WebHostWayland.cpp
+ create mode 100644 xbmc/cores/WebPlayer/wayland/WebHostWayland.h
+ create mode 100644 xbmc/cores/WebPlayer/wayland/WebVideoBuffer.cpp
+ create mode 100644 xbmc/cores/WebPlayer/wayland/WebVideoBuffer.h
+ create mode 100644 xbmc/cores/WebPlayer/wayland/test/CMakeLists.txt
+ create mode 100644 xbmc/cores/WebPlayer/wayland/test/TestWebHostWayland.cpp
+
+--- a/addons/kodi.webapp/webapp.xsd
++++ b/addons/kodi.webapp/webapp.xsd
+@@ -3,6 +3,25 @@
+ <xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+   <xs:element name="extension">
+     <xs:complexType>
++      <xs:choice minOccurs="0" maxOccurs="unbounded">
++        <xs:element name="useragent">
++          <xs:complexType>
++            <xs:simpleContent>
++              <xs:extension base="xs:string">
++                <xs:attribute name="id" type="xs:string"/>
++              </xs:extension>
++            </xs:simpleContent>
++          </xs:complexType>
++        </xs:element>
++        <xs:element name="userscript" type="xs:string"/>
++        <xs:element name="contentfilter" type="xs:string"/>
++        <xs:element name="viewport">
++          <xs:complexType>
++            <xs:attribute name="width" type="xs:nonNegativeInteger" use="required"/>
++            <xs:attribute name="height" type="xs:nonNegativeInteger" use="required"/>
++          </xs:complexType>
++        </xs:element>
++      </xs:choice>
+       <xs:attribute name="point" type="simpleIdentifier" use="required"/>
+     </xs:complexType>
+   </xs:element>
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -25852,7 +25852,63 @@ msgstr ""
+ 
+ #empty strings from id 40231 to 40232
+ 
+-#empty strings from id 40233 to 40242
++#. Settings category for pages shown inside Kodi
++#: system/settings/settings.xml
++msgctxt "#40233"
++msgid "Web"
++msgstr ""
++
++#empty string with id 40234
++
++#. Help for the Web settings category
++#: system/settings/settings.xml
++msgctxt "#40235"
++msgid "This category contains the settings of the web client Kodi starts to show pages."
++msgstr ""
++
++#. Settings group with the web client's settings
++#: system/settings/settings.xml
++msgctxt "#40236"
++msgid "Web client"
++msgstr ""
++
++#. Name of the setting holding the web client's executable
++#: system/settings/settings.xml
++msgctxt "#40237"
++msgid "Client command"
++msgstr ""
++
++#. Help for setting Client command
++#: system/settings/settings.xml
++msgctxt "#40238"
++msgid "The program Kodi starts as its web client. It connects to Kodi as a Wayland client over an inherited socket and shows the requested page."
++msgstr ""
++
++#. Name of the setting that turns the web client on
++#: system/settings/settings.xml
++msgctxt "#40239"
++msgid "Show web pages"
++msgstr ""
++
++#. Help for setting Show web pages
++#: system/settings/settings.xml
++msgctxt "#40240"
++msgid "Start a web client and show web pages inside Kodi. Turning this off removes every web entry point. A change takes effect when Kodi is started again."
++msgstr ""
++
++#. Name of the setting that starts the web client with Kodi
++#: system/settings/settings.xml
++msgctxt "#40241"
++msgid "Start the web client with Kodi"
++msgstr ""
++
++#. Help for setting Start the web client with Kodi
++#: system/settings/settings.xml
++msgctxt "#40242"
++msgid "Keep the web client running from start-up so that pages open at once. Turn off to start it on first use and save memory."
++msgstr ""
++
++
+ 
+ #. Add-on type: a web application shown through Kodi's web view
+ #: xbmc/addons/addoninfo/AddonInfo.cpp
+@@ -25860,7 +25916,41 @@ msgctxt "#40243"
+ msgid "Web apps"
+ msgstr ""
+ 
+-#empty strings from id 40244 to 40399
++#empty strings from id 40244 to 40248
++
++#. Name of the setting that keeps the files web apps download on disk
++#: system/settings/settings.xml
++msgctxt "#40249"
++msgid "Cache web apps on disk"
++msgstr ""
++
++#. Help for setting Cache web apps on disk
++#: system/settings/settings.xml
++msgctxt "#40250"
++msgid "Keep the files web apps download in Kodi's profile, so that apps start faster on a slow connection after a restart. Off caches them in memory only, which spares the storage the writes."
++msgstr ""
++
++#empty strings from id 40251 to 40273
++
++#. Notification text when the web client could not be started
++#: xbmc/cores/WebPlayer/WebClientManager.cpp
++msgctxt "#40274"
++msgid "The web client could not be started."
++msgstr ""
++
++#. Notification text when the web client stopped unexpectedly
++#: xbmc/cores/WebPlayer/WebClientManager.cpp
++msgctxt "#40275"
++msgid "The web client stopped unexpectedly."
++msgstr ""
++
++#. Notification text when the web client cannot open a web app
++#: xbmc/cores/WebPlayer/WebClientManager.cpp
++msgctxt "#40276"
++msgid "The web client cannot open this web app: {0:s}"
++msgstr ""
++
++#empty strings from id 40277 to 40399
+ 
+ # Video versions
+ 
+--- a/cmake/treedata/optional/common/waylandserver.txt
++++ b/cmake/treedata/optional/common/waylandserver.txt
+@@ -1 +1,3 @@
+ xbmc/platform/linux/waylandhost platform/linux/waylandhost # WAYLANDSERVER
++xbmc/cores/WebPlayer cores/webplayer # WAYLANDSERVER
++xbmc/cores/WebPlayer/wayland cores/webplayer/wayland # WAYLANDSERVER
+--- a/system/settings/settings.xml
++++ b/system/settings/settings.xml
+@@ -3870,6 +3870,41 @@
+         </setting>
+       </group>
+     </category>
++    <category id="web" label="40233" help="40235">
++      <requirement>HAVE_WAYLAND_SERVER</requirement>
++      <group id="1" label="40236">
++        <setting id="web.enabled" type="boolean" label="40239" help="40240">
++          <level>1</level>
++          <default>true</default>
++          <control type="toggle" />
++        </setting>
++        <setting id="web.preload" type="boolean" parent="web.enabled" label="40241" help="40242">
++          <level>1</level>
++          <default>true</default>
++          <dependencies>
++            <dependency type="enable">
++              <condition setting="web.enabled" operator="is">true</condition>
++            </dependency>
++          </dependencies>
++          <control type="toggle" />
++        </setting>
++        <setting id="web.diskcache" type="boolean" parent="web.enabled" label="40249" help="40250">
++          <level>1</level>
++          <default>false</default>
++          <dependencies>
++            <dependency type="enable">
++              <condition setting="web.enabled" operator="is">true</condition>
++            </dependency>
++          </dependencies>
++          <control type="toggle" />
++        </setting>
++        <setting id="web.clientcommand" type="string" label="40237" help="40238">
++          <level>2</level>
++          <default>kodi-webview</default>
++          <control type="edit" format="string" />
++        </setting>
++      </group>
++    </category>
+     <category id="powermanagement" label="14095" help="36387">
+       <group id="1" label="14255">
+         <setting id="powermanagement.displaysoff" type="integer" label="1450" help="36388">
+--- a/xbmc/GUIInfoManager.cpp
++++ b/xbmc/GUIInfoManager.cpp
+@@ -2022,6 +2022,14 @@ constexpr std::array<InfoMap, 10> weathe
+ ///     @skinning_v19 **[New Boolean Condition]** \link  System_SupportsCPUUsage `
+ ///     System.SupportsCPUUsage`\endlink <p>
+ ///   }
++///   \table_row3{   <b>`System.SupportsWebApps`</b>,
++///                  \anchor System_SupportsWebApps
++///                  _boolean_,
++///     @return **True** if web apps can be played here.
++///     <p><hr>
++///     @skinning_v23 **[New Boolean Condition]** \link System_SupportsWebApps `
++///     System.SupportsWebApps`\endlink <p>
++///   }
+ ///   \table_row3{   <b>`System.SupportedHDRTypes`</b>,
+ ///                  \anchor System_SupportedHDRTypes
+ ///                  _string_,
+@@ -2037,7 +2045,7 @@ constexpr std::array<InfoMap, 10> weathe
+ ///     <p>
+ ///   }
+ // clang-format off
+-constexpr std::array<InfoMap, 76> system_labels = {{
++constexpr std::array<InfoMap, 77> system_labels = {{
+     {"hasnetwork",              SYSTEM_ETHERNET_LINK_ACTIVE},
+     {"hasmediadvd",             SYSTEM_MEDIA_DVD},
+     {"hasmediaaudiocd",         SYSTEM_MEDIA_AUDIO_CD},
+@@ -2112,6 +2120,7 @@ constexpr std::array<InfoMap, 76> system
+     {"haspvraddon",             SYSTEM_HAS_PVR_ADDON},
+     {"addonupdatecount",        SYSTEM_ADDON_UPDATE_COUNT},
+     {"supportscpuusage",        SYSTEM_SUPPORTS_CPU_USAGE},
++    {"supportswebapps",         SYSTEM_SUPPORTS_WEB_APPS},
+     {"supportedhdrtypes",       SYSTEM_SUPPORTED_HDR_TYPES},
+     {"isscreensaverinhibited",  SYSTEM_IS_SCREENSAVER_INHIBITED},
+ }};
+--- a/xbmc/LangInfo.cpp
++++ b/xbmc/LangInfo.cpp
+@@ -38,6 +38,7 @@
+ #include <algorithm>
+ #include <array>
+ #include <span>
++#include <string_view>
+ 
+ namespace
+ {
+@@ -47,6 +48,12 @@ std::string GetDateStringWithFormat(cons
+   // eg: '1/02/2003 (D/MM/YYYY)'
+   return date.GetAsLocalizedDate(format) + " (" + format + ")";
+ }
++
++// the languages whose CLDR 47 locale without script or region orders its characters right to left
++constexpr std::array<std::string_view, 22> RIGHT_TO_LEFT_LANGUAGES = {
++    "apc", "ar", "bal", "bgn", "ckb", "dv",  "fa",  "he",  "ks", "lrc", "mzn",
++    "nqo", "ps", "rhg", "sd",  "sdh", "skr", "syr", "trw", "ug", "ur",  "yi",
++};
+ } // namespace
+ 
+ using namespace KODI::LANGINFO;
+@@ -1009,6 +1016,16 @@ const CLocale& CLangInfo::GetLocale() co
+   return language != nullptr ? language->GetLocale() : CLocale::Empty;
+ }
+ 
++bool CLangInfo::IsRightToLeft(const std::string& language /* = "" */) const
++{
++  const LanguageResourcePtr addon = GetLanguageAddon(language);
++  if (addon == nullptr)
++    return false;
++
++  const std::string code = StringUtils::ToLower(addon->GetLocale().GetLanguageCode());
++  return std::ranges::find(RIGHT_TO_LEFT_LANGUAGES, code) != RIGHT_TO_LEFT_LANGUAGES.end();
++}
++
+ const std::string& CLangInfo::GetRegionLocale() const
+ {
+   return m_currentRegion->m_strRegionLocaleName;
+--- a/xbmc/LangInfo.h
++++ b/xbmc/LangInfo.h
+@@ -186,6 +186,12 @@ public:
+   const CLocale& GetLocale() const;
+ 
+   /*!
++   \brief Whether a language, by default the current one, is written right to left.
++   \param language The language add-on id or locale, as GetLanguageAddon() takes it
++   */
++  bool IsRightToLeft(const std::string& language = "") const;
++
++  /*!
+    \brief Returns the system's current locale.
+    */
+   const std::locale& GetSystemLocale() const { return m_systemLocale; }
+--- a/xbmc/application/Application.cpp
++++ b/xbmc/application/Application.cpp
+@@ -46,6 +46,9 @@
+ #include "application/ApplicationPowerHandling.h"
+ #include "application/ApplicationSkinHandling.h"
+ #include "application/ApplicationStackHelper.h"
++#if defined(HAVE_WAYLAND_SERVER)
++#include "cores/WebPlayer/WebClientManager.h"
++#endif
+ #include "application/ApplicationVolumeHandling.h"
+ #include "cores/AudioEngine/Engines/ActiveAE/ActiveAE.h"
+ #include "cores/FFmpeg.h"
+@@ -238,6 +241,9 @@ CApplication::CApplication(void)
+   RegisterComponent(std::make_shared<CApplicationSkinHandling>(this, this, m_bInitializing));
+   RegisterComponent(std::make_shared<CApplicationVolumeHandling>());
+   RegisterComponent(std::make_shared<CApplicationStackHelper>());
++#if defined(HAVE_WAYLAND_SERVER)
++  RegisterComponent(std::make_shared<KODI::WEB::CWebClientManager>());
++#endif
+ }
+ 
+ CApplication::~CApplication(void)
+@@ -793,6 +799,10 @@ bool CApplication::Initialize()
+       // the startup window is considered part of the initialization as it most likely switches to the final window
+       uiInitializationFinished = firstWindow != WINDOW_STARTUP_ANIM;
+     }
++
++#if defined(HAVE_WAYLAND_SERVER)
++    GetComponent<KODI::WEB::CWebClientManager>()->Start();
++#endif
+   }
+ 
+   g_sysinfo.Refresh();
+@@ -1713,6 +1723,10 @@ bool CApplication::Cleanup()
+     ResetCurrentItem();
+     StopPlaying();
+ 
++#if defined(HAVE_WAYLAND_SERVER)
++    GetComponent<KODI::WEB::CWebClientManager>()->Stop();
++#endif
++
+     if (m_ServiceManager)
+       m_ServiceManager->DeinitStageThree();
+ 
+--- /dev/null
++++ b/xbmc/cores/WebPlayer/CMakeLists.txt
+@@ -0,0 +1,9 @@
++if(TARGET ${APP_NAME_LC}::WaylandServer)
++  set(SOURCES WebClientManager.cpp)
++
++  set(HEADERS IWebHost.h
++              WebApp.h
++              WebClientManager.h)
++
++  core_add_library(webplayer)
++endif()
+--- /dev/null
++++ b/xbmc/cores/WebPlayer/IWebHost.h
+@@ -0,0 +1,170 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <cstdint>
++#include <memory>
++#include <string>
++
++class CVideoBuffer;
++
++namespace KODI
++{
++namespace WEB
++{
++
++enum class WebNavigation
++{
++  BACK,
++  FORWARD,
++  RELOAD,
++  STOP,
++};
++
++enum class WebViewError
++{
++  LOAD_FAILED,
++  TLS_FAILED,
++  ENGINE_CRASHED,
++  UNRESPONSIVE,
++  CONFIG_FAILED,
++};
++
++enum class WebCapability
++{
++  //! Kodi's windowing shows the frames the host hands over
++  VIEW_FRAMES,
++};
++
++struct WebOutputMode
++{
++  int32_t width{0};
++  int32_t height{0};
++  int32_t refreshMilliHz{0};
++};
++
++/*!
++ * \brief Receives what the web engine and its views do. All methods run on
++ * one thread of the host.
++ */
++class IWebHostObserver
++{
++public:
++  virtual ~IWebHostObserver() = default;
++
++  virtual void OnEngineReady() = 0;
++
++  /*!
++   * \brief The engine ended, or could not be started; description tells
++   * how a started one ended
++   */
++  virtual void OnEngineExited(bool started, const std::string& description) = 0;
++
++  virtual void OnViewCreated(const std::string& profile) = 0;
++  virtual void OnViewUnavailable(const std::string& profile, const std::string& message) = 0;
++  virtual void OnViewDestroyed(const std::string& profile) = 0;
++
++  /*!
++   * \brief The view shows new content; the observer takes over one reference
++   * to the frame
++   */
++  virtual void OnViewFrame(const std::string& profile, CVideoBuffer* frame) = 0;
++  virtual void OnViewUnmapped(const std::string& profile) = 0;
++
++  /*!
++   * \brief The view hands over no frame any more; it stays until it is closed
++   */
++  virtual void OnViewLost(const std::string& profile) = 0;
++
++  virtual void OnViewUrl(const std::string& profile, const std::string& url) = 0;
++  virtual void OnViewTitle(const std::string& profile, const std::string& title) = 0;
++  virtual void OnViewProgress(const std::string& profile, uint32_t percent) = 0;
++  virtual void OnViewNavigationState(const std::string& profile,
++                                     bool canGoBack,
++                                     bool canGoForward) = 0;
++  virtual void OnViewError(const std::string& profile,
++                           WebViewError code,
++                           const std::string& message) = 0;
++  virtual void OnViewExit(const std::string& profile) = 0;
++  virtual void OnViewMediaState(const std::string& profile,
++                                bool video,
++                                bool audio,
++                                bool paused) = 0;
++};
++
++/*!
++ * \brief A web engine and what carries its views to Kodi. Views are named by
++ * their profile. The methods may be called on any thread; the engine and
++ * capability methods are not serialised by the host, CWebClientManager calls
++ * them under its lock.
++ */
++class IWebHost
++{
++public:
++  virtual ~IWebHost() = default;
++
++  virtual bool Start(IWebHostObserver& observer, const WebOutputMode& mode) = 0;
++  virtual void Stop() = 0;
++  virtual bool HasCapability(WebCapability capability) const = 0;
++
++  /*!
++   * \brief Whether a string can name a profile, a file of a view or a shared
++   * content filter list
++   */
++  virtual bool IsValidName(const std::string& name) const = 0;
++
++  /*!
++   * \brief Start the engine; pages load a CDM from cdmDirectory unless it is
++   * empty
++   */
++  virtual void StartEngine(const std::string& cdmDirectory) = 0;
++  virtual void StopEngine() = 0;
++
++  /*!
++   * \brief Ask the engine for a view of the profile; a request made while no
++   * engine is connected is dropped, and the engine's exit ends it
++   */
++  virtual void WantView(const std::string& profile, const std::string& uplink) = 0;
++  virtual void CloseView(const std::string& profile) = 0;
++
++  // configuration of a view before it loads its first page
++  virtual void SetUserAgent(const std::string& profile, const std::string& userAgent) = 0;
++  virtual void SetViewport(const std::string& profile, uint32_t width, uint32_t height) = 0;
++
++  /*!
++   * \brief Give a view a script or filter; false if the file could not be
++   * opened, and the engine does not get it
++   */
++  virtual bool AddUserScript(const std::string& profile,
++                             const std::string& name,
++                             const std::string& path) = 0;
++  virtual bool AddContentFilter(const std::string& profile,
++                                const std::string& name,
++                                const std::string& path) = 0;
++  virtual void SetLayoutDirection(bool rightToLeft) = 0;
++
++  virtual void LoadUrl(const std::string& profile, const std::string& url) = 0;
++  virtual void Navigate(const std::string& profile, WebNavigation action) = 0;
++  virtual void SetActive(const std::string& profile, bool active) = 0;
++
++  virtual void SetOutputMode(const WebOutputMode& mode) = 0;
++
++  /*!
++   * \brief A display refresh has passed
++   */
++  virtual void FrameDone() = 0;
++};
++
++/*!
++ * \brief The web host of this build
++ */
++std::unique_ptr<IWebHost> CreateWebHost();
++
++} // namespace WEB
++} // namespace KODI
+--- /dev/null
++++ b/xbmc/cores/WebPlayer/WebApp.h
+@@ -0,0 +1,52 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "addons/addoninfo/AddonType.h"
++#include "utils/Variant.h"
++
++#if defined(HAVE_WAYLAND_SERVER)
++#include "ServiceBroker.h"
++#include "application/ApplicationComponents.h"
++#include "cores/WebPlayer/WebClientManager.h"
++#endif
++
++#include <string>
++
++namespace KODI
++{
++namespace WEB
++{
++
++//! \brief Whether web apps can be played: the build has the web host and it runs
++inline bool WebAppsSupported()
++{
++#if defined(HAVE_WAYLAND_SERVER)
++  const auto manager = CServiceBroker::GetAppComponents().GetComponent<CWebClientManager>();
++  return manager && manager->IsEnabled();
++#else
++  return false;
++#endif
++}
++
++//! \brief The text of the first \p element of a web app's manifest whose id is \p id
++inline std::string WebAppElement(const ADDON::CAddonType& type,
++                                 const std::string& element,
++                                 const std::string& id)
++{
++  for (const auto& [name, values] : type.GetValues())
++  {
++    if (name == element && values.GetValue(element + "@id").asString() == id)
++      return values.GetValue(element).asString();
++  }
++  return {};
++}
++
++} // namespace WEB
++} // namespace KODI
+--- /dev/null
++++ b/xbmc/cores/WebPlayer/WebClientManager.cpp
+@@ -0,0 +1,774 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "WebClientManager.h"
++
++#include "FileItem.h"
++#include "FileItemList.h"
++#include "ServiceBroker.h"
++#include "WebApp.h"
++#include "addons/Addon.h"
++#include "addons/AddonManager.h"
++#include "addons/LanguageResource.h"
++#include "addons/addoninfo/AddonType.h"
++#include "cores/VideoPlayer/Buffers/VideoBuffer.h"
++#include "dialogs/GUIDialogKaiToast.h"
++#include "filesystem/Directory.h"
++#include "filesystem/File.h"
++#include "filesystem/SpecialProtocol.h"
++#include "language/Language.h"
++#include "resources/LocalizeStrings.h"
++#include "resources/ResourcesComponent.h"
++#include "settings/Settings.h"
++#include "settings/SettingsComponent.h"
++#include "settings/lib/Setting.h"
++#include "utils/StringUtils.h"
++#include "utils/URIUtils.h"
++#include "utils/Variant.h"
++#include "utils/log.h"
++#include "windowing/GraphicContext.h"
++#include "windowing/WinSystem.h"
++
++#include <algorithm>
++#include <cmath>
++#include <cstdlib>
++#include <mutex>
++#include <utility>
++
++#include <unistd.h>
++
++using namespace KODI::WEB;
++
++namespace
++{
++
++constexpr const char* PROFILE_ROOT = "special://profile/webprofiles/";
++
++std::string CdmDirectory()
++{
++  ADDON::AddonPtr addon;
++  if (!CServiceBroker::GetAddonMgr().GetAddon("inputstream.adaptive", addon,
++                                              ADDON::AddonType::INPUTSTREAM,
++                                              ADDON::OnlyEnabled::CHOICE_YES))
++    return {};
++
++  const std::string path = addon->GetSetting("DECRYPTERPATH");
++  return path.empty() ? path : CSpecialProtocol::TranslatePath(path);
++}
++
++std::string WebAppName(const std::string& profile)
++{
++  ADDON::AddonPtr addon;
++  return CServiceBroker::GetAddonMgr().GetAddon(profile, addon, ADDON::OnlyEnabled::CHOICE_YES)
++             ? addon->Name()
++             : profile;
++}
++
++void NotifyOpenError(const std::string& profile, const std::string& reason)
++{
++  const auto& localizeStrings = CServiceBroker::GetResourcesComponent().GetLocalizeStrings();
++  // "Error opening {0:s}"
++  CGUIDialogKaiToast::QueueNotification(
++      CGUIDialogKaiToast::Error,
++      StringUtils::Format(localizeStrings.Get(13329), WebAppName(profile)), reason);
++}
++
++void NotifyViewLost(const std::string& profile)
++{
++  const auto& localizeStrings = CServiceBroker::GetResourcesComponent().GetLocalizeStrings();
++  CGUIDialogKaiToast::QueueNotification(CGUIDialogKaiToast::Error, WebAppName(profile),
++                                        localizeStrings.Get(40275));
++}
++
++bool IsWebApp(const std::string& profile)
++{
++  ADDON::AddonPtr addon;
++  return CServiceBroker::GetAddonMgr().GetAddon(profile, addon, ADDON::AddonType::WEBAPP,
++                                                ADDON::OnlyEnabled::CHOICE_YES);
++}
++
++// the command is run as execvpe() runs it: a name with a slash as a path,
++// any other through PATH
++bool ClientCommandExists(const std::string& command)
++{
++  if (command.empty())
++    return false;
++  if (command.find('/') != std::string::npos)
++    return access(command.c_str(), X_OK) == 0;
++
++  // without PATH, execvpe() searches a default of the C library's own
++  const char* path = getenv("PATH");
++  if (!path)
++    return true;
++  for (const auto& dir : StringUtils::Split(path, ':'))
++  {
++    if (!dir.empty() && access((dir + "/" + command).c_str(), X_OK) == 0)
++      return true;
++  }
++  return false;
++}
++
++bool WebAppsEnabled()
++{
++  ADDON::VECADDONS addons;
++  return CServiceBroker::GetAddonMgr().GetAddons(addons, ADDON::AddonType::WEBAPP) &&
++         !addons.empty();
++}
++
++// web apps run at the screen's resolution, whatever size the GUI renders at
++WebOutputMode OutputMode()
++{
++  CGraphicContext& gfx = CServiceBroker::GetWinSystem()->GetGfxContext();
++  const RESOLUTION_INFO res = gfx.GetResInfo();
++  WebOutputMode mode;
++  mode.width = res.iScreenWidth;
++  mode.height = res.iScreenHeight;
++  mode.refreshMilliHz = static_cast<int32_t>(std::lround(gfx.GetFPS() * 1000.0f));
++  return mode;
++}
++
++} // unnamed namespace
++
++CWebClientManager::~CWebClientManager()
++{
++  Stop();
++}
++
++void CWebClientManager::Start()
++{
++  const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
++  if (!settings->GetBool(CSettings::SETTING_WEB_ENABLED) || IsEnabled())
++    return;
++
++  if (!StartHost(CreateWebHost(), OutputMode()))
++    return;
++
++  m_registered = true;
++  std::unique_lock lock(m_lock);
++  m_host->SetLayoutDirection(g_langInfo.IsRightToLeft());
++  lock.unlock();
++
++  CServiceBroker::GetWinSystem()->RegisterRenderLoop(this);
++  CServiceBroker::GetWinSystem()->Register(this);
++  settings->RegisterCallback(this, {CSettings::SETTING_LOCALE_LANGUAGE});
++  lock.lock();
++  if (m_state == State::ABSENT)
++    SpawnIfPreloaded();
++}
++
++bool CWebClientManager::StartHost(std::unique_ptr<IWebHost> host, const WebOutputMode& mode)
++{
++  if (!host->HasCapability(WebCapability::VIEW_FRAMES))
++  {
++    CLog::Log(LOGINFO, "CWebClientManager::{}: web apps need the GBM or Wayland windowing",
++              __FUNCTION__);
++    return false;
++  }
++
++  if (!host->Start(*this, mode))
++    return false;
++
++  std::unique_lock lock(m_lock);
++  m_host = std::move(host);
++  return true;
++}
++
++bool CWebClientManager::IsEnabled() const
++{
++  std::unique_lock lock(m_lock);
++  return m_host != nullptr;
++}
++
++IWebHost* CWebClientManager::GetHost() const
++{
++  std::unique_lock lock(m_lock);
++  return m_host.get();
++}
++
++void CWebClientManager::SpawnIfPreloaded()
++{
++  const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
++  // a preloaded client is wasted memory where no web app could use it
++  if (settings->GetBool(CSettings::SETTING_WEB_PRELOAD) && WebAppsEnabled() &&
++      ClientCommandExists(settings->GetString(CSettings::SETTING_WEB_CLIENTCOMMAND)))
++    Spawn();
++}
++
++void CWebClientManager::Stop()
++{
++  std::unique_lock lock(m_lock);
++  // other threads find no host from here on
++  std::unique_ptr<IWebHost> host = std::move(m_host);
++  // a view that goes with the host is no loss to notify of
++  const std::string profile = m_observedProfile;
++  CObserverCall observer = ObserverLosingView(profile);
++  lock.unlock();
++  if (!host)
++    return;
++
++  if (m_registered)
++  {
++    if (const auto settingsComponent = CServiceBroker::GetSettingsComponent())
++      settingsComponent->GetSettings()->UnregisterCallback(this);
++    CServiceBroker::GetWinSystem()->Unregister(this);
++    CServiceBroker::GetWinSystem()->UnregisterRenderLoop(this);
++    m_registered = false;
++  }
++  host->Stop();
++  host.reset();
++  if (observer)
++    observer->OnWebViewGone(profile);
++
++  lock.lock();
++  m_state = State::ABSENT;
++  m_wantPending = false;
++  m_views.clear();
++  m_closing.clear();
++  m_observer = nullptr;
++}
++
++void CWebClientManager::OnSettingChanged(const std::shared_ptr<const CSetting>& setting)
++{
++  if (!setting)
++    return;
++
++  // CLangInfo may learn of the new language after this callback, so ask for that language
++  if (setting->GetId() == CSettings::SETTING_LOCALE_LANGUAGE)
++  {
++    const std::string& language =
++        std::static_pointer_cast<const CSettingString>(setting)->GetValue();
++    std::unique_lock lock(m_lock);
++    if (m_host)
++      m_host->SetLayoutDirection(g_langInfo.IsRightToLeft(language));
++    return;
++  }
++}
++
++// m_lock held
++void CWebClientManager::Spawn()
++{
++  if (!m_host)
++    return;
++
++  const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
++  const std::string command = settings->GetString(CSettings::SETTING_WEB_CLIENTCOMMAND);
++  CLog::Log(LOGINFO, "CWebClientManager::{}: starting {}", __FUNCTION__, command);
++  m_state = State::STARTING;
++  m_host->StartEngine(CdmDirectory());
++}
++
++CWebClientManager::State CWebClientManager::GetState() const
++{
++  std::unique_lock lock(m_lock);
++  return m_state;
++}
++
++bool CWebClientManager::RequestView(const std::string& profile, IWebViewObserver& observer)
++{
++  std::unique_lock lock(m_lock);
++  if (!m_host)
++    return false;
++
++  if (!m_host->IsValidName(profile))
++  {
++    CLog::Log(LOGERROR, "CWebClientManager::{}: \"{}\" cannot name a web profile", __FUNCTION__,
++              profile);
++    return false;
++  }
++  lock.unlock();
++
++  const bool webApp = IsWebApp(profile);
++  const std::string uplink = UplinkOf(profile);
++
++  lock.lock();
++  if (!m_host)
++    return false;
++
++  m_observer = &observer;
++  m_observedProfile = profile;
++  m_observedWebApp = webApp;
++  m_viewLost = false;
++  m_shown = ViewState{};
++  m_shown.profile = profile;
++  m_wantPending = false;
++
++  const auto view = m_views.find(profile);
++  if (view != m_views.end() && view->second && m_uplinks[profile] == uplink)
++  {
++    lock.unlock();
++    observer.OnWebViewAvailable(profile);
++    return true;
++  }
++
++  m_uplinks[profile] = uplink;
++  if (m_closing.count(profile))
++    return true;
++
++  // the uplink is fixed when the client creates the view's session
++  if (view != m_views.end())
++  {
++    CloseView(profile);
++    return true;
++  }
++
++  switch (m_state)
++  {
++    case State::READY:
++      m_host->WantView(profile, uplink);
++      break;
++    case State::STARTING:
++      m_wantPending = true;
++      break;
++    case State::ABSENT:
++    case State::FAILED:
++      m_wantPending = true;
++      Spawn();
++      break;
++  }
++  return true;
++}
++
++void CWebClientManager::ReleaseView(IWebViewObserver& observer)
++{
++  std::unique_lock lock(m_lock);
++  if (m_observer != &observer)
++    return;
++
++  m_observer = nullptr;
++  m_wantPending = false;
++  // the observer is torn down next: calls into it still running finish first
++  m_observerCallsDone.wait(lock, [this] { return m_observerCalls == 0; });
++  CloseView(m_observedProfile);
++}
++
++// the client destroys the view later; a request for the profile waits for that
++void CWebClientManager::CloseView(const std::string& profile)
++{
++  const auto view = m_views.find(profile);
++  if (view == m_views.end() || !m_host)
++    return;
++
++  m_closing.insert(profile);
++  m_views.erase(view);
++  m_host->CloseView(profile);
++}
++
++bool CWebClientManager::GetShownView(ViewState& state) const
++{
++  std::unique_lock lock(m_lock);
++  if (!m_observer)
++    return false;
++
++  state = m_shown;
++  return true;
++}
++
++void CWebClientManager::LoadUrl(const std::string& profile, const std::string& url)
++{
++  std::unique_lock lock(m_lock);
++  if (m_host)
++    m_host->LoadUrl(profile, url);
++}
++
++void CWebClientManager::Navigate(const std::string& profile, WebNavigation action)
++{
++  std::unique_lock lock(m_lock);
++  if (m_host)
++    m_host->Navigate(profile, action);
++}
++
++void CWebClientManager::SetActive(const std::string& profile, bool active)
++{
++  std::unique_lock lock(m_lock);
++  if (m_host)
++    m_host->SetActive(profile, active);
++}
++
++void CWebClientManager::FrameMove()
++{
++  std::unique_lock lock(m_lock);
++  if (m_host)
++    m_host->FrameDone();
++}
++
++void CWebClientManager::OnResetDisplay()
++{
++  std::unique_lock lock(m_lock);
++  if (m_host)
++    m_host->SetOutputMode(OutputMode());
++}
++
++CWebClientManager::CObserverCall::CObserverCall(CWebClientManager& manager,
++                                                IWebViewObserver* observer)
++  : m_manager(manager),
++    m_observer(observer)
++{
++  if (m_observer)
++    ++m_manager.m_observerCalls;
++}
++
++CWebClientManager::CObserverCall::~CObserverCall()
++{
++  if (!m_observer)
++    return;
++
++  std::unique_lock lock(m_manager.m_lock);
++  if (--m_manager.m_observerCalls == 0)
++    m_manager.m_observerCallsDone.notifyAll();
++}
++
++CWebClientManager::CObserverCall CWebClientManager::ObserverOf(const std::string& profile)
++{
++  return CObserverCall(*this, m_observer && m_observedProfile == profile ? m_observer : nullptr);
++}
++
++CWebClientManager::CObserverCall CWebClientManager::ObserverLosingView(const std::string& profile)
++{
++  if (m_viewLost || !m_observer || m_observedProfile != profile)
++    return CObserverCall(*this, nullptr);
++
++  m_viewLost = true;
++  return CObserverCall(*this, m_observer);
++}
++
++// m_lock held
++CWebClientManager::CObserverCall CWebClientManager::ObserverOfFrames(const std::string& profile)
++{
++  const auto view = m_views.find(profile);
++  return view != m_views.end() && view->second ? ObserverOf(profile)
++                                               : CObserverCall(*this, nullptr);
++}
++
++void CWebClientManager::OnViewLost(const std::string& profile)
++{
++  std::unique_lock lock(m_lock);
++  const auto view = m_views.find(profile);
++  if (view != m_views.end())
++    view->second = false;
++}
++
++void CWebClientManager::OnViewUnmapped(const std::string& profile)
++{
++  std::unique_lock lock(m_lock);
++  CObserverCall observer = ObserverOfFrames(profile);
++  lock.unlock();
++  if (observer)
++    observer->OnWebViewUnmapped(profile);
++}
++
++void CWebClientManager::OnViewFrame(const std::string& profile, CVideoBuffer* frame)
++{
++  std::unique_lock lock(m_lock);
++  CObserverCall observer = ObserverOfFrames(profile);
++  lock.unlock();
++  if (observer)
++    observer->OnWebViewFrame(profile, frame);
++  else
++    frame->Release();
++}
++
++void CWebClientManager::OnEngineExited(bool started, const std::string& description)
++{
++  std::unique_lock lock(m_lock);
++  if (!started)
++    CLog::Log(LOGERROR, "CWebClientManager::{}: the web client could not be started", __FUNCTION__);
++  else
++    CLog::Log(LOGWARNING, "CWebClientManager::{}: the web client {}", __FUNCTION__, description);
++  const bool waiting =
++      m_observer && !m_viewLost && m_views.find(m_observedProfile) == m_views.end();
++  const bool starting = !started || m_state == State::STARTING;
++  m_views.clear();
++  m_closing.clear();
++
++  const std::string profile = m_observedProfile;
++  CObserverCall observer = ObserverLosingView(profile);
++  m_wantPending = false;
++  m_state = State::FAILED;
++  lock.unlock();
++
++  if (!observer)
++    return;
++
++  if (waiting)
++  {
++    const auto& localizeStrings = CServiceBroker::GetResourcesComponent().GetLocalizeStrings();
++    NotifyOpenError(profile, localizeStrings.Get(starting ? 40274 : 40275));
++    observer->OnWebViewUnavailable(profile, description);
++    return;
++  }
++  NotifyViewLost(profile);
++  observer->OnWebViewGone(profile);
++}
++
++void CWebClientManager::OnEngineReady()
++{
++  std::unique_lock lock(m_lock);
++  m_state = State::READY;
++  // a view the client created on its own before ready answers the request
++  const bool want = m_wantPending && m_views.find(m_observedProfile) == m_views.end();
++  m_wantPending = false;
++  if (want && m_host)
++    m_host->WantView(m_observedProfile, m_uplinks[m_observedProfile]);
++}
++
++std::string CWebClientManager::UplinkOf(const std::string& profile) const
++{
++  ADDON::AddonPtr addon;
++  if (!CServiceBroker::GetAddonMgr().GetAddon(profile, addon, ADDON::AddonType::WEBAPP,
++                                              ADDON::OnlyEnabled::CHOICE_YES))
++    return {};
++
++  return addon->GetSetting("uplinkaddress");
++}
++
++bool CWebClientManager::ConfigureViewFromAddon(const std::string& profile, std::string& failed)
++{
++  ADDON::AddonPtr addon;
++  const bool found = CServiceBroker::GetAddonMgr().GetAddon(
++      profile, addon, ADDON::AddonType::WEBAPP, ADDON::OnlyEnabled::CHOICE_YES);
++  const auto webapp = found ? std::dynamic_pointer_cast<ADDON::CAddon>(addon) : nullptr;
++  const ADDON::CAddonType* type = webapp ? webapp->Type(ADDON::AddonType::WEBAPP) : nullptr;
++  if (!type)
++  {
++    CLog::Log(LOGERROR, "CWebClientManager::{}: the web app {} is gone", __FUNCTION__, profile);
++    failed = "addon.xml";
++    return false;
++  }
++
++  const std::string identity = webapp->GetSetting("identity");
++  const std::string userAgent = identity == "custom"
++                                    ? webapp->GetSetting("useragent")
++                                    : KODI::WEB::WebAppElement(*type, "useragent", identity);
++  if (!userAgent.empty())
++    m_host->SetUserAgent(profile, userAgent);
++
++  for (const auto& [element, values] : type->GetValues())
++  {
++    if (element == "viewport")
++    {
++      m_host->SetViewport(profile, std::max(values.GetValue("viewport@width").asInteger(), 0),
++                          std::max(values.GetValue("viewport@height").asInteger(), 0));
++      continue;
++    }
++
++    const bool script = element == "userscript";
++    if (!script && (element != "contentfilter" || !values.GetValue("contentfilter@list").empty()))
++      continue;
++
++    const std::string file = values.GetValue(element).asString();
++    if (!SendProfileFile(profile, URIUtils::AddFileToFolder(webapp->Path(), file), script, failed))
++      return false;
++  }
++  return true;
++}
++
++// m_lock held
++bool CWebClientManager::ConfigureView(const std::string& profile, bool webApp, std::string& failed)
++{
++  if (webApp || IsWebApp(profile))
++    return ConfigureViewFromAddon(profile, failed);
++
++  const std::string root = PROFILE_ROOT + profile + "/";
++  if (!XFILE::CDirectory::Exists(root))
++    return true;
++
++  std::vector<uint8_t> userAgent;
++  if (XFILE::CFile().LoadFile(root + "user-agent", userAgent) > 0)
++  {
++    std::string value(userAgent.begin(), userAgent.end());
++    m_host->SetUserAgent(profile, StringUtils::Trim(value));
++  }
++  return SendProfileFiles(profile, root + "scripts/", ".js", true, failed) &&
++         SendProfileFiles(profile, root + "filters/", ".txt", false, failed);
++}
++
++bool CWebClientManager::SendProfileFiles(const std::string& profile,
++                                         const std::string& path,
++                                         const std::string& extension,
++                                         bool scripts,
++                                         std::string& failed)
++{
++  if (!XFILE::CDirectory::Exists(path))
++    return true;
++
++  CFileItemList items;
++  if (!XFILE::CDirectory::GetDirectory(path, items, extension, XFILE::DIR_FLAG_NO_FILE_DIRS))
++  {
++    CLog::Log(LOGERROR, "CWebClientManager::{}: cannot list {}", __FUNCTION__, path);
++    failed = path;
++    return false;
++  }
++
++  std::vector<std::string> files;
++  for (const auto& item : items)
++  {
++    if (!item->IsFolder())
++      files.push_back(item->GetPath());
++  }
++  std::sort(files.begin(), files.end());
++
++  for (const std::string& file : files)
++  {
++    if (!SendProfileFile(profile, file, scripts, failed))
++      return false;
++  }
++  return true;
++}
++
++bool CWebClientManager::SendProfileFile(const std::string& profile,
++                                        const std::string& file,
++                                        bool script,
++                                        std::string& failed)
++{
++  const std::string name = URIUtils::GetFileName(file);
++  if (script ? m_host->AddUserScript(profile, name, file)
++             : m_host->AddContentFilter(profile, name, file))
++    return true;
++
++  failed = name;
++  return false;
++}
++
++void CWebClientManager::OnViewCreated(const std::string& profile)
++{
++  std::unique_lock lock(m_lock);
++  if (!m_host)
++    return;
++
++  m_views[profile] = true;
++  CObserverCall observer = ObserverOf(profile);
++  // the player that asked for the view has stopped since
++  if (!observer)
++  {
++    CloseView(profile);
++    return;
++  }
++  m_wantPending = false;
++  std::string failed;
++  const bool configured = ConfigureView(profile, m_observedWebApp, failed);
++  lock.unlock();
++
++  if (configured)
++  {
++    observer->OnWebViewAvailable(profile);
++    return;
++  }
++
++  OnViewError(profile, WebViewError::CONFIG_FAILED, failed + " is missing or cannot be used");
++}
++
++void CWebClientManager::OnViewUnavailable(const std::string& profile, const std::string& message)
++{
++  std::unique_lock lock(m_lock);
++  CObserverCall observer = ObserverLosingView(profile);
++  lock.unlock();
++  if (!observer)
++    return;
++
++  const auto& localizeStrings = CServiceBroker::GetResourcesComponent().GetLocalizeStrings();
++  NotifyOpenError(profile, StringUtils::Format(localizeStrings.Get(40276), message));
++  observer->OnWebViewUnavailable(profile, message);
++}
++
++void CWebClientManager::OnViewUrl(const std::string& profile, const std::string& url)
++{
++  std::unique_lock lock(m_lock);
++  CObserverCall observer = ObserverOf(profile);
++  if (observer)
++    m_shown.url = url;
++  lock.unlock();
++  if (observer)
++    observer->OnWebViewUrl(profile, url);
++}
++
++void CWebClientManager::OnViewTitle(const std::string& profile, const std::string& title)
++{
++  std::unique_lock lock(m_lock);
++  CObserverCall observer = ObserverOf(profile);
++  if (observer)
++    m_shown.title = title;
++  lock.unlock();
++  if (observer)
++    observer->OnWebViewTitle(profile, title);
++}
++
++void CWebClientManager::OnViewProgress(const std::string& profile, uint32_t percent)
++{
++  std::unique_lock lock(m_lock);
++  CObserverCall observer = ObserverOf(profile);
++  lock.unlock();
++  if (observer)
++    observer->OnWebViewProgress(profile, percent);
++}
++
++void CWebClientManager::OnViewNavigationState(const std::string& profile,
++                                              bool canGoBack,
++                                              bool canGoForward)
++{
++  std::unique_lock lock(m_lock);
++  CObserverCall observer = ObserverOf(profile);
++  if (observer)
++  {
++    m_shown.canGoBack = canGoBack;
++    m_shown.canGoForward = canGoForward;
++  }
++  lock.unlock();
++  if (observer)
++    observer->OnWebViewNavigationState(profile, canGoBack, canGoForward);
++}
++
++void CWebClientManager::OnViewError(const std::string& profile,
++                                    WebViewError code,
++                                    const std::string& message)
++{
++  if (code == WebViewError::CONFIG_FAILED)
++    NotifyOpenError(profile, message);
++
++  std::unique_lock lock(m_lock);
++  CObserverCall observer = ObserverOf(profile);
++  lock.unlock();
++  if (observer)
++    observer->OnWebViewError(profile, code, message);
++}
++
++void CWebClientManager::OnViewExit(const std::string& profile)
++{
++  std::unique_lock lock(m_lock);
++  CObserverCall observer = ObserverOf(profile);
++  lock.unlock();
++  if (observer)
++    observer->OnWebViewExit(profile);
++}
++
++void CWebClientManager::OnViewMediaState(const std::string& profile,
++                                         bool video,
++                                         bool audio,
++                                         bool paused)
++{
++  std::unique_lock lock(m_lock);
++  CObserverCall observer = ObserverOf(profile);
++  lock.unlock();
++  if (observer)
++    observer->OnWebViewMediaState(profile, video, audio, paused);
++}
++
++void CWebClientManager::OnViewDestroyed(const std::string& profile)
++{
++  std::unique_lock lock(m_lock);
++  m_views.erase(profile);
++  const bool closed = m_closing.erase(profile) > 0;
++  CObserverCall observer = closed ? ObserverOf(profile) : ObserverLosingView(profile);
++  if (closed && observer && m_host)
++    m_host->WantView(profile, m_uplinks[profile]);
++  lock.unlock();
++  if (!closed && observer)
++  {
++    NotifyViewLost(profile);
++    observer->OnWebViewGone(profile);
++  }
++}
+--- /dev/null
++++ b/xbmc/cores/WebPlayer/WebClientManager.h
+@@ -0,0 +1,221 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "IWebHost.h"
++#include "application/IApplicationComponent.h"
++#include "guilib/DispResource.h"
++#include "settings/lib/ISettingCallback.h"
++#include "threads/Condition.h"
++#include "threads/CriticalSection.h"
++
++#include <map>
++#include <memory>
++#include <set>
++#include <string>
++
++namespace KODI
++{
++namespace WEB
++{
++
++/*!
++ * \brief What a player wants to know about the view it asked for. All
++ * methods run on the host thread.
++ */
++class IWebViewObserver
++{
++public:
++  virtual ~IWebViewObserver() = default;
++
++  virtual void OnWebViewAvailable(const std::string& profile) = 0;
++  virtual void OnWebViewUnavailable(const std::string& profile, const std::string& message) = 0;
++  virtual void OnWebViewGone(const std::string& profile) = 0;
++
++  /*!
++   * \brief The view shows new content; the observer takes over one reference
++   * to the frame
++   */
++  virtual void OnWebViewFrame(const std::string& profile, CVideoBuffer* frame) = 0;
++  virtual void OnWebViewUnmapped(const std::string& profile) = 0;
++  virtual void OnWebViewUrl(const std::string& profile, const std::string& url) = 0;
++  virtual void OnWebViewTitle(const std::string& profile, const std::string& title) = 0;
++  virtual void OnWebViewProgress(const std::string& profile, uint32_t percent) = 0;
++  virtual void OnWebViewNavigationState(const std::string& profile,
++                                        bool canGoBack,
++                                        bool canGoForward) = 0;
++  virtual void OnWebViewError(const std::string& profile,
++                              WebViewError code,
++                              const std::string& message) = 0;
++  virtual void OnWebViewExit(const std::string& profile) = 0;
++  virtual void OnWebViewMediaState(const std::string& profile,
++                                   bool video,
++                                   bool audio,
++                                   bool paused) = 0;
++};
++
++/*!
++ * \brief Runs the web host for Kodi's lifetime and the web client
++ * alongside: the client is started once the GUI is up, a view lives as long
++ * as the player that shows it, and a client that exits on its own stays down
++ * until the next request.
++ */
++class CWebClientManager : public IApplicationComponent,
++                          public IWebHostObserver,
++                          public IRenderLoop,
++                          public IDispResource,
++                          public ISettingCallback
++{
++public:
++  enum class State
++  {
++    ABSENT,
++    STARTING,
++    READY,
++    FAILED,
++  };
++
++  struct ViewState
++  {
++    std::string profile;
++    std::string url;
++    std::string title;
++    bool canGoBack{false};
++    bool canGoForward{false};
++  };
++
++  CWebClientManager() = default;
++  ~CWebClientManager() override;
++
++  void Start();
++
++  /*!
++   * \brief Run a host that shows its frames; Start() does so with the web
++   * host of this build
++   */
++  bool StartHost(std::unique_ptr<IWebHost> host, const WebOutputMode& mode);
++  void Stop();
++
++  bool IsEnabled() const;
++  State GetState() const;
++
++  /*!
++   * \brief The host, for a player with a view: Stop() runs after it closed
++   */
++  IWebHost* GetHost() const;
++
++  /*!
++   * \brief Ask for the view of a profile on behalf of an observer; the
++   * answer comes through the observer, at once if the view exists
++   */
++  bool RequestView(const std::string& profile, IWebViewObserver& observer);
++
++  /*!
++   * \brief The observer is done with its view, which closes; returns once no
++   * call into the observer runs any more, so never from such a call
++   */
++  void ReleaseView(IWebViewObserver& observer);
++
++  /*!
++   * \brief What the view a player asked for reports; false without one
++   */
++  bool GetShownView(ViewState& state) const;
++
++  void LoadUrl(const std::string& profile, const std::string& url);
++  void Navigate(const std::string& profile, WebNavigation action);
++  void SetActive(const std::string& profile, bool active);
++
++  // implementation of IRenderLoop
++  void FrameMove() override;
++
++  // implementation of IDispResource
++  void OnResetDisplay() override;
++
++  // implementation of ISettingCallback
++  void OnSettingChanged(const std::shared_ptr<const CSetting>& setting) override;
++
++  // implementation of IWebHostObserver
++  void OnEngineReady() override;
++  void OnEngineExited(bool started, const std::string& description) override;
++  void OnViewCreated(const std::string& profile) override;
++  void OnViewUnavailable(const std::string& profile, const std::string& message) override;
++  void OnViewDestroyed(const std::string& profile) override;
++  void OnViewFrame(const std::string& profile, CVideoBuffer* frame) override;
++  void OnViewUnmapped(const std::string& profile) override;
++  void OnViewLost(const std::string& profile) override;
++  void OnViewUrl(const std::string& profile, const std::string& url) override;
++  void OnViewTitle(const std::string& profile, const std::string& title) override;
++  void OnViewProgress(const std::string& profile, uint32_t percent) override;
++  void OnViewNavigationState(const std::string& profile,
++                             bool canGoBack,
++                             bool canGoForward) override;
++  void OnViewError(const std::string& profile,
++                   WebViewError code,
++                   const std::string& message) override;
++  void OnViewExit(const std::string& profile) override;
++  void OnViewMediaState(const std::string& profile, bool video, bool audio, bool paused) override;
++
++private:
++  // a call into the observer in progress, counted for ReleaseView(); made
++  // under m_lock
++  class CObserverCall
++  {
++  public:
++    CObserverCall(CWebClientManager& manager, IWebViewObserver* observer);
++    ~CObserverCall();
++    CObserverCall(const CObserverCall&) = delete;
++    CObserverCall& operator=(const CObserverCall&) = delete;
++
++    explicit operator bool() const { return m_observer != nullptr; }
++    IWebViewObserver* operator->() const { return m_observer; }
++
++  private:
++    CWebClientManager& m_manager;
++    IWebViewObserver* m_observer;
++  };
++
++  void Spawn();
++  void SpawnIfPreloaded();
++  bool ConfigureView(const std::string& profile, bool webApp, std::string& failed);
++  bool ConfigureViewFromAddon(const std::string& profile, std::string& failed);
++  std::string UplinkOf(const std::string& profile) const;
++  bool SendProfileFiles(const std::string& profile,
++                        const std::string& path,
++                        const std::string& extension,
++                        bool scripts,
++                        std::string& failed);
++  bool SendProfileFile(const std::string& profile,
++                       const std::string& file,
++                       bool script,
++                       std::string& failed);
++  CObserverCall ObserverOf(const std::string& profile);
++  CObserverCall ObserverOfFrames(const std::string& profile);
++  CObserverCall ObserverLosingView(const std::string& profile);
++  void CloseView(const std::string& profile);
++
++  std::unique_ptr<IWebHost> m_host;
++  bool m_registered{false};
++  mutable CCriticalSection m_lock;
++  State m_state{State::ABSENT};
++  IWebViewObserver* m_observer{nullptr};
++  int m_observerCalls{0};
++  XbmcThreads::ConditionVariable m_observerCallsDone;
++  std::string m_observedProfile;
++  bool m_observedWebApp{false};
++  ViewState m_shown;
++  bool m_wantPending{false};
++  bool m_viewLost{false};
++  // the views of the client, true while one hands over frames
++  std::map<std::string, bool> m_views;
++  std::map<std::string, std::string> m_uplinks;
++  std::set<std::string> m_closing;
++};
++
++} // namespace WEB
++} // namespace KODI
+--- /dev/null
++++ b/xbmc/cores/WebPlayer/wayland/CMakeLists.txt
+@@ -0,0 +1,15 @@
++if(TARGET ${APP_NAME_LC}::WaylandServer)
++  set(SOURCES WebHostWayland.cpp
++              WebVideoBuffer.cpp)
++
++  set(HEADERS WebHostWayland.h
++              WebVideoBuffer.h)
++
++  include_directories(${CMAKE_BINARY_DIR}/${CORE_BUILD_DIR}/platform/linux/waylandhost)
++
++  core_add_library(webplayer_wayland)
++
++  if(ENABLE_TESTING)
++    add_subdirectory(test)
++  endif()
++endif()
+--- /dev/null
++++ b/xbmc/cores/WebPlayer/wayland/WebHostWayland.cpp
+@@ -0,0 +1,446 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "WebHostWayland.h"
++
++#include "ServiceBroker.h"
++#include "WebVideoBuffer.h"
++#include "filesystem/Directory.h"
++#include "filesystem/SpecialProtocol.h"
++#include "settings/Settings.h"
++#include "settings/SettingsComponent.h"
++#include "utils/StringUtils.h"
++#include "utils/log.h"
++#include "windowing/WinSystem.h"
++
++#include "platform/linux/waylandhost/WaylandBuffer.h"
++#include "platform/linux/waylandhost/WaylandSurface.h"
++
++#if defined(HAVE_GBM)
++#include "windowing/gbm/WinSystemGbm.h"
++#include "windowing/gbm/drm/DRMUtils.h"
++
++#include "platform/linux/input/LibInputSettings.h"
++#endif
++
++#if defined(HAVE_WAYLAND)
++#include "windowing/wayland/WinSystemWayland.h"
++#endif
++
++#include <cerrno>
++#include <cstring>
++#include <limits>
++#include <tuple>
++#include <utility>
++
++#include <fcntl.h>
++#include <sys/stat.h>
++#include <unistd.h>
++#include <xf86drm.h>
++
++using namespace KODI::WEB;
++using namespace KODI::WAYLANDHOST;
++
++namespace
++{
++
++constexpr const char* CACHE_TEMP = "special://temp/webcache";
++constexpr const char* CACHE_KEPT = "special://profile/webcache";
++
++// web frames are DRM PRIME buffers, which only the GLES renderers of GBM and Wayland take
++bool WindowingShowsWebFrames()
++{
++#if defined(HAS_GLES)
++#if defined(HAVE_GBM)
++  if (dynamic_cast<KODI::WINDOWING::GBM::CWinSystemGbm*>(CServiceBroker::GetWinSystem()))
++    return true;
++#endif
++#if defined(HAVE_WAYLAND)
++  if (dynamic_cast<KODI::WINDOWING::WAYLAND::CWinSystemWayland*>(CServiceBroker::GetWinSystem()))
++    return true;
++#endif
++#endif
++  return false;
++}
++
++std::string FirstRenderNode()
++{
++  std::string path;
++  drmDevicePtr devices[16] = {};
++  const int count = drmGetDevices2(0, devices, std::size(devices));
++  for (int i = 0; i < count && path.empty(); ++i)
++  {
++    if (devices[i]->available_nodes & (1 << DRM_NODE_RENDER))
++      path = devices[i]->nodes[DRM_NODE_RENDER];
++  }
++  if (count > 0)
++    drmFreeDevices(devices, count);
++  return path;
++}
++
++} // unnamed namespace
++
++std::unique_ptr<IWebHost> KODI::WEB::CreateWebHost()
++{
++  return std::make_unique<CWebHostWayland>();
++}
++
++CWebHostWayland::CWebHostWayland() : m_pool(std::make_shared<CWebVideoBufferPool>())
++{
++}
++
++CWebHostWayland::~CWebHostWayland()
++{
++  Stop();
++}
++
++bool CWebHostWayland::Start(IWebHostObserver& observer, const WebOutputMode& mode)
++{
++  WaylandHostConfig config;
++  config.width = mode.width;
++  config.height = mode.height;
++  config.refreshMilliHz = mode.refreshMilliHz;
++
++#if defined(HAVE_GBM)
++  if (auto* gbm = dynamic_cast<WINDOWING::GBM::CWinSystemGbm*>(CServiceBroker::GetWinSystem()))
++  {
++    if (auto drm = gbm->GetDrm())
++      config.renderDevicePath = drm->GetRenderDevicePath();
++    config.keyboardLayout = CServiceBroker::GetSettingsComponent()->GetSettings()->GetString(
++        CLibInputSettings::SETTING_INPUT_LIBINPUTKEYBOARDLAYOUT);
++    std::tie(config.physicalWidth, config.physicalHeight) = gbm->GetPhysicalSize();
++  }
++#endif
++  if (config.renderDevicePath.empty())
++    config.renderDevicePath = FirstRenderNode();
++  if (config.renderDevicePath.empty())
++  {
++    CLog::Log(LOGERROR, "CWebHostWayland::{}: no render device for the clients", __FUNCTION__);
++    return false;
++  }
++
++  CLog::Log(LOGINFO, "CWebHostWayland::{}: hosting {}x{} ({}x{} mm) at {} mHz on {}", __FUNCTION__,
++            config.width, config.height, config.physicalWidth, config.physicalHeight,
++            config.refreshMilliHz, config.renderDevicePath);
++
++  m_observer = &observer;
++  m_host = std::make_unique<CWaylandHost>(*this, std::move(config));
++  if (!m_host->Start())
++  {
++    m_host.reset();
++    return false;
++  }
++  return true;
++}
++
++void CWebHostWayland::Stop()
++{
++  if (!m_host)
++    return;
++
++  m_host->Stop();
++  m_host.reset();
++  m_views.clear();
++  m_surfaces.clear();
++}
++
++bool CWebHostWayland::HasCapability(WebCapability capability) const
++{
++  switch (capability)
++  {
++    case WebCapability::VIEW_FRAMES:
++      return WindowingShowsWebFrames();
++  }
++  return false;
++}
++
++bool CWebHostWayland::IsValidName(const std::string& name) const
++{
++  return CWaylandHost::IsValidWebProfile(name);
++}
++
++void CWebHostWayland::StartEngine(const std::string& cdmDirectory)
++{
++  const auto settings = CServiceBroker::GetSettingsComponent()->GetSettings();
++  // a disk cache in Kodi's profile writes to its storage as pages load, so
++  // it is kept only while the user asks for one
++  const bool diskCache = settings->GetBool(CSettings::SETTING_WEB_DISKCACHE);
++  if (!diskCache && XFILE::CDirectory::Exists(CACHE_KEPT))
++    XFILE::CDirectory::RemoveRecursive(CACHE_KEPT);
++  // the client keeps profile data under XDG_DATA_HOME; Kodi's profile is
++  // where it survives restarts and follows the Kodi profile in use
++  std::map<std::string, std::string> env{
++      {"WPE_PLATFORM", "wayland"},
++      {"XDG_DATA_HOME", CSpecialProtocol::TranslatePath("special://profile/webdata")},
++      {"XDG_CACHE_HOME", CSpecialProtocol::TranslatePath(diskCache ? CACHE_KEPT : CACHE_TEMP)},
++      {"KODI_WEBVIEW_DISK_CACHE", diskCache ? "1" : "0"}};
++  // pages decrypt with the CDM that inputstream.adaptive installed
++  if (!cdmDirectory.empty())
++    env.emplace("KODI_WEB_CDM_DIR", cdmDirectory);
++  m_host->SpawnClient({settings->GetString(CSettings::SETTING_WEB_CLIENTCOMMAND)}, std::move(env));
++}
++
++void CWebHostWayland::StopEngine()
++{
++  m_host->TerminateClients();
++}
++
++void CWebHostWayland::WantView(const std::string& profile, const std::string& uplink)
++{
++  m_host->WebWantView(profile, uplink);
++}
++
++void CWebHostWayland::CloseView(const std::string& profile)
++{
++  m_host->Post([this, profile] { ForgetView(profile); });
++  m_host->WebViewClose(profile);
++}
++
++void CWebHostWayland::ForgetView(const std::string& profile)
++{
++  const auto view = m_views.find(profile);
++  if (view == m_views.end())
++    return;
++
++  m_surfaces.erase(view->second);
++  m_views.erase(view);
++}
++
++void CWebHostWayland::SetUserAgent(const std::string& profile, const std::string& userAgent)
++{
++  m_host->WebViewSetUserAgent(profile, userAgent);
++}
++
++void CWebHostWayland::SetViewport(const std::string& profile, uint32_t width, uint32_t height)
++{
++  m_host->WebViewSetViewport(profile, width, height);
++}
++
++bool CWebHostWayland::AddUserScript(const std::string& profile,
++                                    const std::string& name,
++                                    const std::string& path)
++{
++  return AddFile(profile, name, path, true);
++}
++
++bool CWebHostWayland::AddContentFilter(const std::string& profile,
++                                       const std::string& name,
++                                       const std::string& path)
++{
++  return AddFile(profile, name, path, false);
++}
++
++bool CWebHostWayland::AddFile(const std::string& profile,
++                              const std::string& name,
++                              const std::string& path,
++                              bool script)
++{
++  UTILS::POSIX::CFileHandle fd(
++      open(CSpecialProtocol::TranslatePath(path).c_str(), O_RDONLY | O_CLOEXEC));
++  struct stat st = {};
++  if (!fd || fstat(fd, &st) != 0)
++  {
++    CLog::Log(LOGERROR, "CWebHostWayland::{}: cannot read {}: {}", __FUNCTION__, path,
++              strerror(errno));
++    return false;
++  }
++
++  if (st.st_size > std::numeric_limits<uint32_t>::max())
++  {
++    CLog::Log(LOGERROR, "CWebHostWayland::{}: {} has {} bytes, more than the web client takes",
++              __FUNCTION__, path, st.st_size);
++    return false;
++  }
++
++  const auto size = static_cast<uint32_t>(st.st_size);
++  if (script)
++    m_host->WebViewAddUserScript(profile, name, std::move(fd), size);
++  else
++    m_host->WebViewAddContentFilter(profile, name, std::move(fd), size);
++  return true;
++}
++
++void CWebHostWayland::SetLayoutDirection(bool rightToLeft)
++{
++  m_host->WebSetLayoutDirection(rightToLeft);
++}
++
++void CWebHostWayland::LoadUrl(const std::string& profile, const std::string& url)
++{
++  m_host->WebViewLoadUrl(profile, url);
++}
++
++void CWebHostWayland::Navigate(const std::string& profile, WebNavigation action)
++{
++  switch (action)
++  {
++    case WebNavigation::BACK:
++      m_host->WebViewNavigate(profile, WAYLANDHOST::WebNavigation::BACK);
++      break;
++    case WebNavigation::FORWARD:
++      m_host->WebViewNavigate(profile, WAYLANDHOST::WebNavigation::FORWARD);
++      break;
++    case WebNavigation::RELOAD:
++      m_host->WebViewNavigate(profile, WAYLANDHOST::WebNavigation::RELOAD);
++      break;
++    case WebNavigation::STOP:
++      m_host->WebViewNavigate(profile, WAYLANDHOST::WebNavigation::STOP);
++      break;
++  }
++}
++
++void CWebHostWayland::SetActive(const std::string& profile, bool active)
++{
++  m_host->WebViewSetActive(profile, active);
++}
++
++void CWebHostWayland::SetOutputMode(const WebOutputMode& mode)
++{
++  m_host->SetOutputMode(mode.width, mode.height, mode.refreshMilliHz);
++}
++
++void CWebHostWayland::FrameDone()
++{
++  m_host->FrameDone();
++}
++
++void CWebHostWayland::OnSurfaceMapped(CWaylandSurface& surface)
++{
++  CLog::Log(LOGINFO, "CWebHostWayland::{}: a client surface is up", __FUNCTION__);
++}
++
++void CWebHostWayland::OnSurfaceUnmapped(CWaylandSurface& surface)
++{
++  const auto entry = m_surfaces.find(&surface);
++  if (entry != m_surfaces.end())
++    m_observer->OnViewUnmapped(entry->second);
++}
++
++void CWebHostWayland::OnSurfaceDestroyed(CWaylandSurface& surface)
++{
++  const auto entry = m_surfaces.find(&surface);
++  if (entry == m_surfaces.end())
++    return;
++
++  const std::string profile = entry->second;
++  m_surfaces.erase(entry);
++  const auto view = m_views.find(profile);
++  if (view == m_views.end() || view->second != &surface)
++    return;
++
++  view->second = nullptr;
++  m_observer->OnViewLost(profile);
++}
++
++void CWebHostWayland::OnSurfaceFrame(CWaylandSurface& surface,
++                                     std::shared_ptr<CWaylandBuffer> buffer)
++{
++  const auto entry = m_surfaces.find(&surface);
++  const auto view = entry == m_surfaces.end() ? m_views.end() : m_views.find(entry->second);
++  if (view == m_views.end() || view->second != &surface)
++  {
++    buffer->Unlock();
++    return;
++  }
++
++  auto* frame = static_cast<CWebVideoBuffer*>(m_pool->Get());
++  frame->SetBuffer(std::move(buffer));
++  m_observer->OnViewFrame(view->first, frame);
++}
++
++void CWebHostWayland::OnClientExited(pid_t pid, int status)
++{
++  m_views.clear();
++  m_surfaces.clear();
++  m_observer->OnEngineExited(pid >= 0,
++                             StringUtils::Format("(pid {}) exited with status {}", pid, status));
++}
++
++void CWebHostWayland::OnWebClientReady()
++{
++  m_observer->OnEngineReady();
++}
++
++void CWebHostWayland::OnWebViewCreated(const std::string& profile, CWaylandSurface& surface)
++{
++  m_views[profile] = &surface;
++  m_surfaces[&surface] = profile;
++  m_observer->OnViewCreated(profile);
++}
++
++void CWebHostWayland::OnWebViewUnavailable(const std::string& profile, const std::string& message)
++{
++  m_observer->OnViewUnavailable(profile, message);
++}
++
++void CWebHostWayland::OnWebViewUrl(const std::string& profile, const std::string& url)
++{
++  m_observer->OnViewUrl(profile, url);
++}
++
++void CWebHostWayland::OnWebViewTitle(const std::string& profile, const std::string& title)
++{
++  m_observer->OnViewTitle(profile, title);
++}
++
++void CWebHostWayland::OnWebViewProgress(const std::string& profile, uint32_t percent)
++{
++  m_observer->OnViewProgress(profile, percent);
++}
++
++void CWebHostWayland::OnWebViewNavigationState(const std::string& profile,
++                                               bool canGoBack,
++                                               bool canGoForward)
++{
++  m_observer->OnViewNavigationState(profile, canGoBack, canGoForward);
++}
++
++void CWebHostWayland::OnWebViewError(const std::string& profile,
++                                     uint32_t code,
++                                     const std::string& message)
++{
++  switch (static_cast<WAYLANDHOST::WebViewError>(code))
++  {
++    case WAYLANDHOST::WebViewError::LOAD_FAILED:
++      m_observer->OnViewError(profile, WebViewError::LOAD_FAILED, message);
++      break;
++    case WAYLANDHOST::WebViewError::TLS_FAILED:
++      m_observer->OnViewError(profile, WebViewError::TLS_FAILED, message);
++      break;
++    case WAYLANDHOST::WebViewError::ENGINE_CRASHED:
++      m_observer->OnViewError(profile, WebViewError::ENGINE_CRASHED, message);
++      break;
++    case WAYLANDHOST::WebViewError::UNRESPONSIVE:
++      m_observer->OnViewError(profile, WebViewError::UNRESPONSIVE, message);
++      break;
++    case WAYLANDHOST::WebViewError::CONFIG_FAILED:
++      m_observer->OnViewError(profile, WebViewError::CONFIG_FAILED, message);
++      break;
++    default:
++      break;
++  }
++}
++
++void CWebHostWayland::OnWebViewExit(const std::string& profile)
++{
++  m_observer->OnViewExit(profile);
++}
++
++void CWebHostWayland::OnWebViewMediaState(const std::string& profile,
++                                          bool video,
++                                          bool audio,
++                                          bool paused)
++{
++  m_observer->OnViewMediaState(profile, video, audio, paused);
++}
++
++void CWebHostWayland::OnWebViewDestroyed(const std::string& profile)
++{
++  ForgetView(profile);
++  m_observer->OnViewDestroyed(profile);
++}
+--- /dev/null
++++ b/xbmc/cores/WebPlayer/wayland/WebHostWayland.h
+@@ -0,0 +1,103 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "cores/WebPlayer/IWebHost.h"
++
++#include "platform/linux/waylandhost/WaylandHost.h"
++
++#include <map>
++#include <memory>
++#include <string>
++
++namespace KODI
++{
++namespace WEB
++{
++
++class CWebVideoBufferPool;
++
++/*!
++ * \brief The web host of Linux: the web client is a process spawned under a
++ * Wayland host and speaks kodi_web_v1, and its views are surfaces whose
++ * dmabufs become DRM PRIME pictures.
++ */
++class CWebHostWayland : public IWebHost, public WAYLANDHOST::IWaylandHostObserver
++{
++public:
++  CWebHostWayland();
++  ~CWebHostWayland() override;
++
++  // implementation of IWebHost
++  bool Start(IWebHostObserver& observer, const WebOutputMode& mode) override;
++  void Stop() override;
++  bool HasCapability(WebCapability capability) const override;
++  bool IsValidName(const std::string& name) const override;
++  void StartEngine(const std::string& cdmDirectory) override;
++  void StopEngine() override;
++  void WantView(const std::string& profile, const std::string& uplink) override;
++  void CloseView(const std::string& profile) override;
++  void SetUserAgent(const std::string& profile, const std::string& userAgent) override;
++  void SetViewport(const std::string& profile, uint32_t width, uint32_t height) override;
++  bool AddUserScript(const std::string& profile,
++                     const std::string& name,
++                     const std::string& path) override;
++  bool AddContentFilter(const std::string& profile,
++                        const std::string& name,
++                        const std::string& path) override;
++  void SetLayoutDirection(bool rightToLeft) override;
++  void LoadUrl(const std::string& profile, const std::string& url) override;
++  void Navigate(const std::string& profile, WebNavigation action) override;
++  void SetActive(const std::string& profile, bool active) override;
++  void SetOutputMode(const WebOutputMode& mode) override;
++  void FrameDone() override;
++
++  // implementation of IWaylandHostObserver
++  void OnSurfaceMapped(WAYLANDHOST::CWaylandSurface& surface) override;
++  void OnSurfaceUnmapped(WAYLANDHOST::CWaylandSurface& surface) override;
++  void OnSurfaceDestroyed(WAYLANDHOST::CWaylandSurface& surface) override;
++  void OnSurfaceFrame(WAYLANDHOST::CWaylandSurface& surface,
++                      std::shared_ptr<WAYLANDHOST::CWaylandBuffer> buffer) override;
++  void OnClientExited(pid_t pid, int status) override;
++  void OnWebClientReady() override;
++  void OnWebViewCreated(const std::string& profile, WAYLANDHOST::CWaylandSurface& surface) override;
++  void OnWebViewUnavailable(const std::string& profile, const std::string& message) override;
++  void OnWebViewUrl(const std::string& profile, const std::string& url) override;
++  void OnWebViewTitle(const std::string& profile, const std::string& title) override;
++  void OnWebViewProgress(const std::string& profile, uint32_t percent) override;
++  void OnWebViewNavigationState(const std::string& profile,
++                                bool canGoBack,
++                                bool canGoForward) override;
++  void OnWebViewError(const std::string& profile,
++                      uint32_t code,
++                      const std::string& message) override;
++  void OnWebViewExit(const std::string& profile) override;
++  void OnWebViewMediaState(const std::string& profile,
++                           bool video,
++                           bool audio,
++                           bool paused) override;
++  void OnWebViewDestroyed(const std::string& profile) override;
++
++private:
++  void ForgetView(const std::string& profile);
++  bool AddFile(const std::string& profile,
++               const std::string& name,
++               const std::string& path,
++               bool script);
++
++  IWebHostObserver* m_observer{nullptr};
++  std::unique_ptr<WAYLANDHOST::CWaylandHost> m_host;
++  const std::shared_ptr<CWebVideoBufferPool> m_pool;
++  // host thread only
++  std::map<std::string, WAYLANDHOST::CWaylandSurface*> m_views;
++  std::map<WAYLANDHOST::CWaylandSurface*, std::string> m_surfaces;
++};
++
++} // namespace WEB
++} // namespace KODI
+--- /dev/null
++++ b/xbmc/cores/WebPlayer/wayland/WebVideoBuffer.cpp
+@@ -0,0 +1,112 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "WebVideoBuffer.h"
++
++#include "platform/linux/waylandhost/WaylandBuffer.h"
++
++#include <mutex>
++
++using namespace KODI::WEB;
++using KODI::WAYLANDHOST::CWaylandBuffer;
++
++CWebVideoBuffer::CWebVideoBuffer(int id) : CVideoBufferDRMPRIME(id)
++{
++}
++
++CWebVideoBuffer::~CWebVideoBuffer()
++{
++  ClearBuffer();
++}
++
++void CWebVideoBuffer::SetBuffer(std::shared_ptr<CWaylandBuffer> buffer)
++{
++  ClearBuffer();
++  m_buffer = std::move(buffer);
++
++  m_descriptor = {};
++  AVDRMLayerDescriptor& layer = m_descriptor.layers[0];
++  m_descriptor.nb_layers = 1;
++  layer.format = m_buffer->GetFormat();
++  layer.nb_planes = static_cast<int>(m_buffer->GetPlaneCount());
++
++  for (unsigned int i = 0; i < m_buffer->GetPlaneCount(); ++i)
++  {
++    const auto& plane = m_buffer->GetPlane(i);
++    int object = 0;
++    while (object < m_descriptor.nb_objects && m_descriptor.objects[object].fd != plane.fd)
++      ++object;
++    if (object == m_descriptor.nb_objects)
++    {
++      m_descriptor.objects[object].fd = plane.fd;
++      m_descriptor.objects[object].format_modifier = m_buffer->GetModifier();
++      ++m_descriptor.nb_objects;
++    }
++    layer.planes[i].object_index = object;
++    layer.planes[i].offset = plane.offset;
++    layer.planes[i].pitch = plane.stride;
++  }
++}
++
++void CWebVideoBuffer::ClearBuffer()
++{
++  if (!m_buffer)
++    return;
++
++  m_buffer->Unlock();
++  m_buffer.reset();
++  m_descriptor = {};
++}
++
++uint32_t CWebVideoBuffer::GetWidth() const
++{
++  return m_buffer ? m_buffer->GetWidth() : 0;
++}
++
++uint32_t CWebVideoBuffer::GetHeight() const
++{
++  return m_buffer ? m_buffer->GetHeight() : 0;
++}
++
++AVDRMFrameDescriptor* CWebVideoBuffer::GetDescriptor() const
++{
++  return const_cast<AVDRMFrameDescriptor*>(&m_descriptor);
++}
++
++CWebVideoBufferPool::~CWebVideoBufferPool()
++{
++  for (CWebVideoBuffer* buffer : m_all)
++    delete buffer;
++}
++
++CVideoBuffer* CWebVideoBufferPool::Get()
++{
++  std::unique_lock lock(m_critSection);
++
++  CWebVideoBuffer* buffer;
++  if (!m_free.empty())
++  {
++    buffer = m_all[m_free.front()];
++    m_free.pop_front();
++  }
++  else
++  {
++    buffer = new CWebVideoBuffer(static_cast<int>(m_all.size()));
++    m_all.push_back(buffer);
++  }
++
++  buffer->Acquire(GetPtr());
++  return buffer;
++}
++
++void CWebVideoBufferPool::Return(int id)
++{
++  std::unique_lock lock(m_critSection);
++  m_all[id]->ClearBuffer();
++  m_free.push_back(id);
++}
+--- /dev/null
++++ b/xbmc/cores/WebPlayer/wayland/WebVideoBuffer.h
+@@ -0,0 +1,68 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "cores/VideoPlayer/Buffers/VideoBufferDRMPRIME.h"
++#include "threads/CriticalSection.h"
++
++#include <deque>
++#include <memory>
++#include <vector>
++
++namespace KODI
++{
++namespace WAYLANDHOST
++{
++class CWaylandBuffer;
++}
++
++namespace WEB
++{
++
++/*!
++ * \brief A Wayland client's dmabuf presented to the video renderers as a
++ * DRM PRIME picture. The wl_buffer stays locked for the client until the
++ * renderers return it to the pool.
++ */
++class CWebVideoBuffer : public CVideoBufferDRMPRIME
++{
++public:
++  explicit CWebVideoBuffer(int id);
++  ~CWebVideoBuffer() override;
++
++  void SetBuffer(std::shared_ptr<WAYLANDHOST::CWaylandBuffer> buffer);
++  void ClearBuffer();
++
++  // implementation of CVideoBufferDRMPRIME
++  uint32_t GetWidth() const override;
++  uint32_t GetHeight() const override;
++  AVDRMFrameDescriptor* GetDescriptor() const override;
++
++private:
++  std::shared_ptr<WAYLANDHOST::CWaylandBuffer> m_buffer;
++  AVDRMFrameDescriptor m_descriptor{};
++};
++
++class CWebVideoBufferPool : public IVideoBufferPool
++{
++public:
++  ~CWebVideoBufferPool() override;
++
++  // implementation of IVideoBufferPool
++  CVideoBuffer* Get() override;
++  void Return(int id) override;
++
++private:
++  CCriticalSection m_critSection;
++  std::vector<CWebVideoBuffer*> m_all;
++  std::deque<int> m_free;
++};
++
++} // namespace WEB
++} // namespace KODI
+--- /dev/null
++++ b/xbmc/cores/WebPlayer/wayland/test/CMakeLists.txt
+@@ -0,0 +1,4 @@
++set(SOURCES TestWebHostWayland.cpp)
++set(HEADERS)
++
++core_add_test_library(webplayer_wayland_test)
+--- /dev/null
++++ b/xbmc/cores/WebPlayer/wayland/test/TestWebHostWayland.cpp
+@@ -0,0 +1,123 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "cores/WebPlayer/wayland/WebHostWayland.h"
++#include "filesystem/SpecialProtocol.h"
++
++#include "platform/linux/waylandhost/WaylandHost.h"
++#include "platform/posix/utils/FileHandle.h"
++
++#include <cstdio>
++#include <fstream>
++#include <memory>
++#include <string>
++
++#include <fcntl.h>
++#include <gtest/gtest.h>
++#include <sys/stat.h>
++#include <unistd.h>
++
++using namespace KODI::WEB;
++using KODI::UTILS::POSIX::CFileHandle;
++
++namespace
++{
++
++class CNoClients : public KODI::WAYLANDHOST::IWaylandHostObserver
++{
++public:
++  void OnSurfaceMapped(KODI::WAYLANDHOST::CWaylandSurface&) override {}
++  void OnSurfaceUnmapped(KODI::WAYLANDHOST::CWaylandSurface&) override {}
++  void OnSurfaceDestroyed(KODI::WAYLANDHOST::CWaylandSurface&) override {}
++  void OnSurfaceFrame(KODI::WAYLANDHOST::CWaylandSurface&,
++                      std::shared_ptr<KODI::WAYLANDHOST::CWaylandBuffer>) override
++  {
++  }
++  void OnClientExited(pid_t, int) override {}
++  void OnWebViewUnavailable(const std::string&, const std::string&) override { ++unavailable; }
++
++  int unavailable{0};
++};
++
++// a pipe reports its end only once no descriptor of its write end is left
++bool WriteEndIsClosed(int readEnd)
++{
++  char byte;
++  return read(readEnd, &byte, 1) == 0;
++}
++
++} // unnamed namespace
++
++TEST(TestWebHostWayland, NamesAreSingleSafePathComponents)
++{
++  const CWebHostWayland host;
++
++  EXPECT_TRUE(host.IsValidName("default"));
++  EXPECT_TRUE(host.IsValidName("webapp.example-1_2"));
++  EXPECT_FALSE(host.IsValidName(""));
++  EXPECT_FALSE(host.IsValidName("."));
++  EXPECT_FALSE(host.IsValidName(".."));
++  EXPECT_FALSE(host.IsValidName("a/b"));
++  EXPECT_FALSE(host.IsValidName("a b"));
++  EXPECT_FALSE(host.IsValidName(std::string(1024, 'a')));
++}
++
++TEST(TestWebHostWayland, AFileThatCannotBeOpenedIsNotAdded)
++{
++  if (geteuid() == 0)
++    GTEST_SKIP() << "root opens a file of mode 000";
++
++  const std::string path = CSpecialProtocol::TranslatePath("special://temp/webhost-unreadable");
++  std::ofstream(path) << "||ads.example^\n";
++  ASSERT_EQ(chmod(path.c_str(), 0), 0);
++  CWebHostWayland host;
++
++  EXPECT_FALSE(host.AddUserScript("profile", "unreadable.js", path));
++  EXPECT_FALSE(host.AddContentFilter("profile", "unreadable.txt", path));
++
++  std::remove(path.c_str());
++}
++
++TEST(TestWebHostWayland, AMissingFileIsNotAdded)
++{
++  CWebHostWayland host;
++
++  EXPECT_FALSE(host.AddUserScript("profile", "missing.js", "special://temp/webhost-missing"));
++  EXPECT_FALSE(host.AddContentFilter("profile", "missing.txt", "special://temp/webhost-missing"));
++}
++
++TEST(TestWebHostWayland, TheFileOfADroppedTaskIsClosed)
++{
++  int script[2];
++  int filter[2];
++  ASSERT_EQ(pipe2(script, O_CLOEXEC | O_NONBLOCK), 0);
++  ASSERT_EQ(pipe2(filter, O_CLOEXEC | O_NONBLOCK), 0);
++  const CFileHandle scriptEnd(script[0]);
++  const CFileHandle filterEnd(filter[0]);
++  CNoClients observer;
++  // a host that was not started drops what it is asked to do
++  KODI::WAYLANDHOST::CWaylandHost host(observer, {});
++
++  host.WebViewAddUserScript("profile", "script.js", CFileHandle(script[1]), 0);
++  host.WebViewAddContentFilter("profile", "filter.txt", CFileHandle(filter[1]), 0);
++
++  EXPECT_TRUE(WriteEndIsClosed(scriptEnd));
++  EXPECT_TRUE(WriteEndIsClosed(filterEnd));
++}
++
++TEST(TestWebHostWayland, AWantViewWithoutAClientIsDropped)
++{
++  CNoClients observer;
++  KODI::WAYLANDHOST::CWaylandHost host(observer, {});
++  // the test runs the posted task in place of the host thread
++  host.GetTaskQueue()->Open();
++  host.WebWantView("profile", "");
++  host.GetTaskQueue()->Run();
++
++  EXPECT_EQ(observer.unavailable, 0);
++}
+--- a/xbmc/guilib/guiinfo/GUIInfoLabels.h
++++ b/xbmc/guilib/guiinfo/GUIInfoLabels.h
+@@ -135,7 +135,7 @@ constexpr uint32_t SYSTEM_MEDIA_DVD
+ constexpr uint32_t SYSTEM_DVDREADY                   = 128;
+ constexpr uint32_t SYSTEM_HAS_ALARM                  = 129;
+ constexpr uint32_t SYSTEM_SUPPORTS_CPU_USAGE         = 130;
+-// unused id 131
++constexpr uint32_t SYSTEM_SUPPORTS_WEB_APPS          = 131;
+ constexpr uint32_t SYSTEM_SCREEN_MODE                = 132;
+ constexpr uint32_t SYSTEM_SCREEN_WIDTH               = 133;
+ constexpr uint32_t SYSTEM_SCREEN_HEIGHT              = 134;
+--- a/xbmc/guilib/guiinfo/SystemGUIInfo.cpp
++++ b/xbmc/guilib/guiinfo/SystemGUIInfo.cpp
+@@ -18,6 +18,7 @@
+ #include "application/AppParams.h"
+ #include "application/ApplicationComponents.h"
+ #include "application/ApplicationPowerHandling.h"
++#include "cores/WebPlayer/WebApp.h"
+ #include "guilib/GUIComponent.h"
+ #include "guilib/GUIWindowManager.h"
+ #include "guilib/guiinfo/GUIInfo.h"
+@@ -680,6 +681,9 @@ bool CSystemGUIInfo::GetBool(bool& value
+     case SYSTEM_SUPPORTS_CPU_USAGE:
+       value = CServiceBroker::GetCPUInfo()->SupportsCPUUsage();
+       return true;
++    case SYSTEM_SUPPORTS_WEB_APPS:
++      value = KODI::WEB::WebAppsSupported();
++      return true;
+     case SYSTEM_GET_BOOL:
+       value = CServiceBroker::GetSettingsComponent()->GetSettings()->GetBool(info.GetData3());
+       return true;
+--- a/xbmc/settings/SettingConditions.cpp
++++ b/xbmc/settings/SettingConditions.cpp
+@@ -397,6 +397,9 @@ void CSettingConditions::Initialize()
+ #ifdef HAVE_LIBVDPAU
+   m_simpleConditions.emplace("have_libvdpau");
+ #endif
++#ifdef HAVE_WAYLAND_SERVER
++  m_simpleConditions.emplace("have_wayland_server");
++#endif
+ #ifdef TARGET_ANDROID
+   m_simpleConditions.emplace("has_mediacodec");
+ #endif
+--- a/xbmc/settings/Settings.h
++++ b/xbmc/settings/Settings.h
+@@ -338,6 +338,10 @@ public:
+   static constexpr auto SETTING_WEATHER_CURRENTLOCATION = "weather.currentlocation";
+   static constexpr auto SETTING_WEATHER_ADDON = "weather.addon";
+   static constexpr auto SETTING_WEATHER_ADDONSETTINGS = "weather.addonsettings";
++  static constexpr auto SETTING_WEB_ENABLED = "web.enabled";
++  static constexpr auto SETTING_WEB_PRELOAD = "web.preload";
++  static constexpr auto SETTING_WEB_DISKCACHE = "web.diskcache";
++  static constexpr auto SETTING_WEB_CLIENTCOMMAND = "web.clientcommand";
+   static constexpr auto SETTING_SERVICES_DEVICENAME = "services.devicename";
+   static constexpr auto SETTING_SERVICES_DEVICEUUID = "services.deviceuuid";
+   static constexpr auto SETTING_SERVICES_UPNP = "services.upnp";

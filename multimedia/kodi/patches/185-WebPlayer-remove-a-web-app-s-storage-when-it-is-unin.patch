@@ -1,0 +1,532 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Daniel Golle <daniel@makrotopia.org>
+Date: Sat, 5 Dec 2026 01:05:13 +0000
+Subject: [PATCH] WebPlayer: remove a web app's storage when it is uninstalled
+
+The pages of a web app store their data, logins among it, in the web
+client's profile directories, outside addon_data.
+IAddon::OnPostUnInstall() takes whether the uninstall removes the
+add-on's data; CWebApp passes that to the web client manager, which ends
+the app if it is shown and has the client discard the profile's storage
+with clear_profile of kodi_web_manager_v1. The manager keeps the
+profiles to clear in the Kodi profile and hands them to every host it
+starts until the client confirms one with profile_cleared, which covers
+an app uninstalled while no host or no client runs.
+
+Signed-off-by: Daniel Golle <daniel@makrotopia.org>
+---
+ xbmc/addons/Addon.cpp                         |  4 +-
+ xbmc/addons/Addon.h                           |  4 +-
+ xbmc/addons/AddonInstaller.cpp                |  2 +-
+ xbmc/addons/IAddon.h                          |  2 +-
+ xbmc/addons/WebApp.cpp                        | 15 ++++
+ xbmc/addons/WebApp.h                          |  2 +
+ xbmc/addons/binary-addons/AddonDll.cpp        |  2 +-
+ xbmc/addons/binary-addons/AddonDll.h          |  2 +-
+ xbmc/cores/WebPlayer/IWebHost.h               |  7 ++
+ xbmc/cores/WebPlayer/WebClientManager.cpp     | 69 ++++++++++++++++
+ xbmc/cores/WebPlayer/WebClientManager.h       | 11 ++-
+ xbmc/cores/WebPlayer/WebPlayer.cpp            |  7 ++
+ xbmc/cores/WebPlayer/WebPlayer.h              |  1 +
+ .../WebPlayer/test/TestWebClientManager.cpp   | 78 +++++++++++++++++++
+ .../WebPlayer/wayland/WebHostWayland.cpp      | 10 +++
+ xbmc/cores/WebPlayer/wayland/WebHostWayland.h |  2 +
+ .../linux/waylandhost/WaylandHost.cpp         |  1 +
+ xbmc/platform/linux/waylandhost/WaylandHost.h |  1 +
+ 18 files changed, 211 insertions(+), 9 deletions(-)
+
+--- a/xbmc/addons/Addon.cpp
++++ b/xbmc/addons/Addon.cpp
+@@ -672,9 +672,9 @@ void OnPreUnInstall(const AddonPtr& addo
+   addon->OnPreUnInstall();
+ }
+ 
+-void OnPostUnInstall(const AddonPtr& addon)
++void OnPostUnInstall(const AddonPtr& addon, bool removeData)
+ {
+-  addon->OnPostUnInstall();
++  addon->OnPostUnInstall(removeData);
+ }
+ 
+ } // namespace ADDON
+--- a/xbmc/addons/Addon.h
++++ b/xbmc/addons/Addon.h
+@@ -29,7 +29,7 @@ using AddonInfoPtr = std::shared_ptr<CAd
+ void OnPreInstall(const AddonPtr& addon);
+ void OnPostInstall(const AddonPtr& addon, bool update, bool modal);
+ void OnPreUnInstall(const AddonPtr& addon);
+-void OnPostUnInstall(const AddonPtr& addon);
++void OnPostUnInstall(const AddonPtr& addon, bool removeData);
+ 
+ class CAddon : public IAddon
+ {
+@@ -393,7 +393,7 @@ public:
+   void OnPreInstall() override{};
+   void OnPostInstall(bool update, bool modal) override{};
+   void OnPreUnInstall() override{};
+-  void OnPostUnInstall() override{};
++  void OnPostUnInstall(bool removeData) override {};
+ 
+ protected:
+   /*!
+--- a/xbmc/addons/AddonInstaller.cpp
++++ b/xbmc/addons/AddonInstaller.cpp
+@@ -1303,7 +1303,7 @@ bool CAddonUnInstallJob::DoWork()
+   if (database.Open())
+     database.OnPostUnInstall(m_addon->ID());
+ 
+-  ADDON::OnPostUnInstall(m_addon);
++  ADDON::OnPostUnInstall(m_addon, m_removeData);
+ 
+   if (m_recurseOrphaned == RecurseOrphaned::CHOICE_YES)
+   {
+--- a/xbmc/addons/IAddon.h
++++ b/xbmc/addons/IAddon.h
+@@ -153,7 +153,7 @@ public:
+   virtual void OnPreInstall() = 0;
+   virtual void OnPostInstall(bool update, bool modal) = 0;
+   virtual void OnPreUnInstall() = 0;
+-  virtual void OnPostUnInstall() = 0;
++  virtual void OnPostUnInstall(bool removeData) = 0;
+ };
+ 
+ }; // namespace ADDON
+--- a/xbmc/addons/WebApp.cpp
++++ b/xbmc/addons/WebApp.cpp
+@@ -8,6 +8,7 @@
+ 
+ #include "WebApp.h"
+ 
++#include "ServiceBroker.h"
+ #include "addons/addoninfo/AddonInfo.h"
+ #include "addons/addoninfo/AddonType.h"
+ #include "cores/WebPlayer/WebApp.h"
+@@ -17,6 +18,11 @@
+ #include "utils/XMLUtils.h"
+ #include "utils/log.h"
+ 
++#if defined(HAVE_WAYLAND_SERVER)
++#include "application/ApplicationComponents.h"
++#include "cores/WebPlayer/WebClientManager.h"
++#endif
++
+ #include <set>
+ 
+ using namespace ADDON;
+@@ -95,6 +101,15 @@ void CWebApp::DropUnusedKodiSettings(TiX
+   }
+ }
+ 
++void CWebApp::OnPostUnInstall(bool removeData)
++{
++#if defined(HAVE_WAYLAND_SERVER)
++  CServiceBroker::GetAppComponents()
++      .GetComponent<KODI::WEB::CWebClientManager>()
++      ->OnWebAppUninstalled(ID(), removeData);
++#endif
++}
++
+ bool CWebApp::LoadSettingsDefinition(const std::string& path, CXBMCTinyXML& doc, AddonInstanceId id)
+ {
+   if (id != ADDON_SETTINGS_ID)
+--- a/xbmc/addons/WebApp.h
++++ b/xbmc/addons/WebApp.h
+@@ -23,6 +23,8 @@ class CWebApp : public CAddon
+ public:
+   explicit CWebApp(const AddonInfoPtr& addonInfo);
+ 
++  void OnPostUnInstall(bool removeData) override;
++
+ protected:
+   bool LoadSettingsDefinition(const std::string& path,
+                               CXBMCTinyXML& doc,
+--- a/xbmc/addons/binary-addons/AddonDll.cpp
++++ b/xbmc/addons/binary-addons/AddonDll.cpp
+@@ -332,7 +332,7 @@ void CAddonDll::OnPreUnInstall()
+     m_binaryAddonBase->OnPreUnInstall();
+ }
+ 
+-void CAddonDll::OnPostUnInstall()
++void CAddonDll::OnPostUnInstall(bool removeData)
+ {
+   if (m_binaryAddonBase)
+     m_binaryAddonBase->OnPostUnInstall();
+--- a/xbmc/addons/binary-addons/AddonDll.h
++++ b/xbmc/addons/binary-addons/AddonDll.h
+@@ -106,7 +106,7 @@ public:
+   void OnPreInstall() override;
+   void OnPostInstall(bool update, bool modal) override;
+   void OnPreUnInstall() override;
+-  void OnPostUnInstall() override;
++  void OnPostUnInstall(bool removeData) override;
+ 
+   bool Initialized() const { return m_initialized; }
+ 
+--- a/xbmc/cores/WebPlayer/IWebHost.h
++++ b/xbmc/cores/WebPlayer/IWebHost.h
+@@ -136,6 +136,7 @@ public:
+                                     WebFilterListStage stage,
+                                     uint32_t done,
+                                     uint32_t total) = 0;
++  virtual void OnProfileCleared(const std::string& profile) = 0;
+ 
+   virtual void OnTextInputEnabled(const TextInputState& state) = 0;
+   virtual void OnTextInputUpdated(const TextInputState& state) = 0;
+@@ -257,6 +258,12 @@ public:
+   virtual void WantView(const std::string& profile, const std::string& uplink) = 0;
+   virtual void CloseView(const std::string& profile) = 0;
+ 
++  /*!
++   * \brief Have the engine discard what the pages of a profile stored;
++   * OnProfileCleared() follows once it has
++   */
++  virtual void ClearProfile(const std::string& profile) = 0;
++
+   // configuration of a view before it loads its first page
+   virtual void SetUserAgent(const std::string& profile, const std::string& userAgent) = 0;
+   virtual void SetViewport(const std::string& profile, uint32_t width, uint32_t height) = 0;
+--- a/xbmc/cores/WebPlayer/WebClientManager.cpp
++++ b/xbmc/cores/WebPlayer/WebClientManager.cpp
+@@ -59,6 +59,8 @@ namespace
+ {
+ 
+ constexpr const char* PROFILE_ROOT = "special://profile/webprofiles/";
++// the profiles whose storage a client has yet to discard, one per line
++constexpr const char* PROFILES_TO_CLEAR = "special://profile/webprofiles-to-clear.txt";
+ 
+ void OnWebKeyboardText(CGUIKeyboard*, const std::string& text)
+ {
+@@ -251,6 +253,35 @@ bool WebAppFilesUsable(const IWebHost& h
+   return !type || WebAppFilesOf(host, addon, *type, files, failed);
+ }
+ 
++std::set<std::string> ProfilesToClear()
++{
++  std::vector<uint8_t> content;
++  if (!XFILE::CFile::Exists(PROFILES_TO_CLEAR, false) ||
++      XFILE::CFile().LoadFile(PROFILES_TO_CLEAR, content) <= 0)
++    return {};
++
++  const std::vector<std::string> lines =
++      StringUtils::Split(std::string(content.begin(), content.end()), '\n');
++  std::set<std::string> profiles(lines.begin(), lines.end());
++  profiles.erase("");
++  return profiles;
++}
++
++void SaveProfilesToClear(const std::set<std::string>& profiles)
++{
++  if (profiles.empty())
++  {
++    XFILE::CFile::Delete(PROFILES_TO_CLEAR);
++    return;
++  }
++
++  const std::string content = StringUtils::Join(profiles, "\n");
++  XFILE::CFile file;
++  if (!file.OpenForWrite(PROFILES_TO_CLEAR, true) ||
++      file.Write(content.data(), content.size()) != static_cast<ssize_t>(content.size()))
++    CLog::Log(LOGERROR, "CWebClientManager::{}: cannot write {}", __FUNCTION__, PROFILES_TO_CLEAR);
++}
++
+ void AddFilterListsOf(const ADDON::AddonPtr& addon, std::set<std::string>& lists)
+ {
+   const ADDON::CAddonType* type = WebAppType(std::dynamic_pointer_cast<ADDON::CAddon>(addon));
+@@ -376,6 +407,13 @@ bool CWebClientManager::StartHost(std::u
+ 
+   std::unique_lock lock(m_lock);
+   m_host = std::move(host);
++
++  std::set<std::string> profiles = ProfilesToClear();
++  if (std::erase_if(profiles,
++                    [this](const auto& profile) { return !m_host->IsValidName(profile); }))
++    SaveProfilesToClear(profiles);
++  for (const auto& profile : profiles)
++    m_host->ClearProfile(profile);
+   return true;
+ }
+ 
+@@ -897,6 +935,37 @@ void CWebClientManager::OnEngineReady()
+     m_host->WantView(m_observedProfile, m_uplinks[m_observedProfile]);
+ }
+ 
++void CWebClientManager::OnWebAppUninstalled(const std::string& profile, bool removeData)
++{
++  std::unique_lock lock(m_lock);
++  if (profile == DEFAULT_PROFILE)
++    return;
++
++  if (removeData)
++  {
++    std::set<std::string> profiles = ProfilesToClear();
++    if (profiles.insert(profile).second)
++      SaveProfilesToClear(profiles);
++  }
++  if (!m_host || !m_host->IsValidName(profile))
++    return;
++
++  if (removeData)
++    m_host->ClearProfile(profile);
++  CObserverCall observer = ObserverOf(profile);
++  lock.unlock();
++  if (observer)
++    observer->OnWebAppUninstalled(profile);
++}
++
++void CWebClientManager::OnProfileCleared(const std::string& profile)
++{
++  std::unique_lock lock(m_lock);
++  std::set<std::string> profiles = ProfilesToClear();
++  if (profiles.erase(profile))
++    SaveProfilesToClear(profiles);
++}
++
+ std::string CWebClientManager::UplinkOf(const std::string& profile) const
+ {
+   ADDON::AddonPtr addon;
+--- a/xbmc/cores/WebPlayer/WebClientManager.h
++++ b/xbmc/cores/WebPlayer/WebClientManager.h
+@@ -36,7 +36,7 @@ namespace WEB
+ 
+ /*!
+  * \brief What a player wants to know about the view it asked for. All
+- * methods run on the host thread.
++ * methods run on the host thread, OnWebAppUninstalled() on any thread.
+  */
+ class IWebViewObserver
+ {
+@@ -67,6 +67,7 @@ public:
+                                    bool video,
+                                    bool audio,
+                                    bool paused) = 0;
++  virtual void OnWebAppUninstalled(const std::string& profile) = 0;
+ };
+ 
+ /*!
+@@ -198,6 +199,13 @@ public:
+    */
+   bool OpenKeyboard();
+ 
++  /*!
++   * \brief A web app was uninstalled: it ends if it is shown, and with
++   * removeData the client discards what the app's pages stored, the next
++   * one to run if none does; any thread
++   */
++  void OnWebAppUninstalled(const std::string& profile, bool removeData);
++
+   // implementation of IRenderLoop
+   void FrameMove() override;
+ 
+@@ -232,6 +240,7 @@ public:
+                             WebFilterListStage stage,
+                             uint32_t done,
+                             uint32_t total) override;
++  void OnProfileCleared(const std::string& profile) override;
+   void OnTextInputEnabled(const TextInputState& state) override;
+   void OnTextInputUpdated(const TextInputState& state) override;
+   void OnTextInputDisabled() override;
+--- a/xbmc/cores/WebPlayer/WebPlayer.cpp
++++ b/xbmc/cores/WebPlayer/WebPlayer.cpp
+@@ -910,6 +910,13 @@ void CWebPlayer::OnWebViewExit(const std
+   StopFromClient();
+ }
+ 
++void CWebPlayer::OnWebAppUninstalled(const std::string& profile)
++{
++  CLog::Log(LOGINFO, "CWebPlayer::{}: the web app of profile \"{}\" is uninstalled", __FUNCTION__,
++            profile);
++  StopFromClient();
++}
++
+ void CWebPlayer::OnWebViewMediaState(const std::string& profile,
+                                      bool video,
+                                      bool audio,
+--- a/xbmc/cores/WebPlayer/WebPlayer.h
++++ b/xbmc/cores/WebPlayer/WebPlayer.h
+@@ -105,6 +105,7 @@ public:
+                            bool video,
+                            bool audio,
+                            bool paused) override;
++  void OnWebAppUninstalled(const std::string& profile) override;
+ 
+   // implementation of IWebVideoObserver
+   void OnWebVideoFrame(CVideoBuffer* frame, const WebVideoFormat& format) override;
+--- a/xbmc/cores/WebPlayer/test/TestWebClientManager.cpp
++++ b/xbmc/cores/WebPlayer/test/TestWebClientManager.cpp
+@@ -24,6 +24,7 @@
+ #include <memory>
+ #include <mutex>
+ #include <string>
++#include <thread>
+ #include <vector>
+ 
+ #include <gtest/gtest.h>
+@@ -61,6 +62,7 @@ public:
+     wanted.push_back(profile);
+   }
+   void CloseView(const std::string&) override {}
++  void ClearProfile(const std::string& profile) override { cleared.push_back(profile); }
+   void SetUserAgent(const std::string&, const std::string&) override {}
+   void SetViewport(const std::string&, uint32_t, uint32_t) override {}
+   void SetSoftwareVideoDecoding(const std::string&, bool) override {}
+@@ -110,6 +112,7 @@ public:
+   std::vector<std::string> filters;
+   std::vector<std::string> wanted;
+   std::vector<std::string> loaded;
++  std::vector<std::string> cleared;
+ };
+ 
+ // loads its page into the view it is handed, as CWebPlayer does
+@@ -142,6 +145,7 @@ public:
+   }
+   void OnWebViewExit(const std::string&) override {}
+   void OnWebViewMediaState(const std::string&, bool, bool, bool) override {}
++  void OnWebAppUninstalled(const std::string&) override {}
+ 
+   int available{0};
+   int unavailable{0};
+@@ -335,6 +339,80 @@ TEST(TestWebClientManagerHost, AHostThat
+   EXPECT_FALSE(manager.IsEnabled());
+ }
+ 
++// has a web app uninstalled on another thread while it stops
++class CStoppingHost : public CFakeHost
++{
++public:
++  explicit CStoppingHost(CWebClientManager& manager) : m_manager(manager) {}
++
++  void Stop() override
++  {
++    m_stopping = true;
++    std::thread uninstall([this] { m_manager.OnWebAppUninstalled(PROFILE, true); });
++    uninstall.join();
++  }
++
++  void ClearProfile(const std::string& profile) override
++  {
++    if (m_stopping)
++      ++clearedWhileStopping;
++    CFakeHost::ClearProfile(profile);
++  }
++
++  static inline int clearedWhileStopping{0};
++
++private:
++  CWebClientManager& m_manager;
++  bool m_stopping{false};
++};
++
++TEST(TestWebClientManagerHost, AnUninstallWhileTheHostStopsClearsOnTheNextStart)
++{
++  CWebClientManager manager;
++  CStoppingHost::clearedWhileStopping = 0;
++  ASSERT_TRUE(manager.StartHost(std::make_unique<CStoppingHost>(manager), WebOutputMode{}));
++
++  manager.Stop();
++
++  EXPECT_EQ(CStoppingHost::clearedWhileStopping, 0);
++  auto host = std::make_unique<CFakeHost>();
++  CFakeHost* next = host.get();
++  ASSERT_TRUE(manager.StartHost(std::move(host), WebOutputMode{}));
++  EXPECT_EQ(next->cleared, std::vector<std::string>{PROFILE});
++  manager.OnProfileCleared(PROFILE);
++}
++
++TEST(TestWebClientManagerHost, AnUninstallWithoutAHostClearsOnTheNextStart)
++{
++  CWebClientManager manager;
++  manager.OnWebAppUninstalled(PROFILE, true);
++
++  auto host = std::make_unique<CFakeHost>();
++  CFakeHost* started = host.get();
++  ASSERT_TRUE(manager.StartHost(std::move(host), WebOutputMode{}));
++
++  EXPECT_EQ(started->cleared, std::vector<std::string>{PROFILE});
++  manager.OnProfileCleared(PROFILE);
++}
++
++TEST(TestWebClientManagerHost, AClearedProfileIsNotClearedAgain)
++{
++  CWebClientManager manager;
++  auto host = std::make_unique<CFakeHost>();
++  CFakeHost* first = host.get();
++  ASSERT_TRUE(manager.StartHost(std::move(host), WebOutputMode{}));
++  manager.OnWebAppUninstalled(PROFILE, true);
++  EXPECT_EQ(first->cleared, std::vector<std::string>{PROFILE});
++  manager.OnProfileCleared(PROFILE);
++  manager.Stop();
++
++  host = std::make_unique<CFakeHost>();
++  CFakeHost* second = host.get();
++  ASSERT_TRUE(manager.StartHost(std::move(host), WebOutputMode{}));
++
++  EXPECT_TRUE(second->cleared.empty());
++}
++
+ // tears its view down when it stops
+ class CViewDroppingHost : public CFakeHost
+ {
+--- a/xbmc/cores/WebPlayer/wayland/WebHostWayland.cpp
++++ b/xbmc/cores/WebPlayer/wayland/WebHostWayland.cpp
+@@ -402,6 +402,11 @@ void CWebHostWayland::ForgetView(const s
+   m_views.erase(view);
+ }
+ 
++void CWebHostWayland::ClearProfile(const std::string& profile)
++{
++  m_host->WebClearProfile(profile);
++}
++
+ void CWebHostWayland::SetUserAgent(const std::string& profile, const std::string& userAgent)
+ {
+   m_host->WebViewSetUserAgent(profile, userAgent);
+@@ -700,6 +705,11 @@ void CWebHostWayland::OnWebFilterListPro
+     m_observer->OnFilterListProgress(name, WebFilterListStage::COMPILE, done, total);
+ }
+ 
++void CWebHostWayland::OnWebProfileCleared(const std::string& profile)
++{
++  m_observer->OnProfileCleared(profile);
++}
++
+ void CWebHostWayland::OnWebViewUrl(const std::string& profile, const std::string& url)
+ {
+   m_observer->OnViewUrl(profile, url);
+--- a/xbmc/cores/WebPlayer/wayland/WebHostWayland.h
++++ b/xbmc/cores/WebPlayer/wayland/WebHostWayland.h
+@@ -47,6 +47,7 @@ public:
+   bool EngineOutdated() const override;
+   void WantView(const std::string& profile, const std::string& uplink) override;
+   void CloseView(const std::string& profile) override;
++  void ClearProfile(const std::string& profile) override;
+   void SetUserAgent(const std::string& profile, const std::string& userAgent) override;
+   void SetViewport(const std::string& profile, uint32_t width, uint32_t height) override;
+   void SetSoftwareVideoDecoding(const std::string& profile, bool allowed) override;
+@@ -96,6 +97,7 @@ public:
+                                uint32_t stage,
+                                uint32_t done,
+                                uint32_t total) override;
++  void OnWebProfileCleared(const std::string& profile) override;
+   void OnWebViewUrl(const std::string& profile, const std::string& url) override;
+   void OnWebViewTitle(const std::string& profile, const std::string& title) override;
+   void OnWebViewProgress(const std::string& profile, uint32_t percent) override;
+--- a/xbmc/platform/linux/waylandhost/WaylandHost.cpp
++++ b/xbmc/platform/linux/waylandhost/WaylandHost.cpp
+@@ -1640,6 +1640,7 @@ void CWaylandHost::OnWebProfileCleared(c
+   CLog::Log(LOGINFO, "CWaylandHost::{}: the storage of profile \"{}\" is cleared", __FUNCTION__,
+             profile);
+   m_profilesToClear.erase(profile);
++  m_observer.OnWebProfileCleared(profile);
+ }
+ 
+ void CWaylandHost::OnWebViewUrl(WebView& view, const char* url)
+--- a/xbmc/platform/linux/waylandhost/WaylandHost.h
++++ b/xbmc/platform/linux/waylandhost/WaylandHost.h
+@@ -99,6 +99,7 @@ public:
+                                        uint32_t total)
+   {
+   }
++  virtual void OnWebProfileCleared(const std::string& profile) {}
+   virtual void OnWebViewUrl(const std::string& profile, const std::string& url) {}
+   virtual void OnWebViewTitle(const std::string& profile, const std::string& title) {}
+   virtual void OnWebViewProgress(const std::string& profile, uint32_t percent) {}

@@ -1,0 +1,453 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Daniel Golle <daniel@makrotopia.org>
+Date: Mon, 9 Nov 2026 02:20:21 +0000
+Subject: [PATCH] WebPlayer: let inputstreamhelper install a web app's Widevine
+ CDM
+
+Web apps such as Netflix need the Widevine CDM that inputstream.adaptive
+keeps in its decrypter path, but nothing installs it for them: Python
+add-ons call inputstreamhelper's check themselves, and web apps run no
+code in Kodi. Before it opens a web app that imports
+script.module.inputstreamhelper while pages have no CDM, the web player
+runs the helper's check_inputstream for Widevine behind a busy dialog,
+which steps back for the helper's own dialogs. The app opens whatever
+the user decides.
+
+The client reads the CDM directory once when it starts, so a client
+that started with another CDM than the one installed now, whoever
+installed it, is restarted before the next web app opens.
+
+Signed-off-by: Daniel Golle <daniel@makrotopia.org>
+---
+ xbmc/cores/WebPlayer/WebClientManager.cpp     | 62 ++++++++++++--
+ xbmc/cores/WebPlayer/WebClientManager.h       | 17 +++-
+ xbmc/cores/WebPlayer/WebPlayer.cpp            | 65 ++++++++++++++-
+ xbmc/cores/WebPlayer/WebPlayer.h              |  1 +
+ xbmc/cores/WebPlayer/WebPlayerDefs.h          |  3 +
+ .../WebPlayer/test/TestWebClientManager.cpp   | 81 ++++++++++++++++++-
+ 6 files changed, 218 insertions(+), 11 deletions(-)
+
+--- a/xbmc/cores/WebPlayer/WebClientManager.cpp
++++ b/xbmc/cores/WebPlayer/WebClientManager.cpp
+@@ -93,6 +93,23 @@ std::string CdmDirectory()
+   return path.empty() ? path : CSpecialProtocol::TranslatePath(path);
+ }
+ 
++// names the CDM the client loads from the directory, the names it looks for;
++// a library replaced in place gets another name
++std::string CdmIn(const std::string& directory)
++{
++  if (directory.empty())
++    return {};
++
++  for (const char* name : {"libwidevinecdm-vendor.so", "libwidevinecdm.so"})
++  {
++    const std::string file = URIUtils::AddFileToFolder(directory, name);
++    struct __stat64 info = {};
++    if (XFILE::CFile::Stat(file, &info) == 0)
++      return StringUtils::Format("{} {} {}", file, info.st_size, info.st_mtime);
++  }
++  return {};
++}
++
+ std::string WebAppName(const std::string& profile)
+ {
+   ADDON::AddonPtr addon;
+@@ -503,14 +520,14 @@ void CWebClientManager::OnSettingChanged
+     m_restartWhenIdle = true;
+     return;
+   }
+-  RestartClientForVideo();
++  RestartClient("the video setting");
+ }
+ 
+ // m_lock held
+-void CWebClientManager::RestartClientForVideo()
++void CWebClientManager::RestartClient(std::string_view reason)
+ {
+-  CLog::Log(LOGINFO, "CWebClientManager::{}: restarting the web client for the video setting",
+-            __FUNCTION__);
++  CLog::Log(LOGINFO, "CWebClientManager::{}: restarting the web client for {}", __FUNCTION__,
++            reason);
+   m_restartWhenIdle = false;
+   m_restarting = true;
+   m_host->StopEngine();
+@@ -526,7 +543,9 @@ void CWebClientManager::Spawn()
+   const std::string command = settings->GetString(CSettings::SETTING_WEB_CLIENTCOMMAND);
+   CLog::Log(LOGINFO, "CWebClientManager::{}: starting {}", __FUNCTION__, command);
+   m_state = State::STARTING;
+-  m_host->StartEngine(CdmDirectory());
++  const std::string cdm = CdmDirectory();
++  m_clientCdm = CdmIn(cdm);
++  m_host->StartEngine(cdm);
+ }
+ 
+ CWebClientManager::State CWebClientManager::GetState() const
+@@ -651,7 +670,7 @@ bool CWebClientManager::RestartIfDue()
+       !m_host->EngineOutdated())
+     return false;
+ 
+-  RestartClientForVideo();
++  RestartClient("the video setting");
+   return true;
+ }
+ 
+@@ -859,6 +878,37 @@ std::string CWebClientManager::UplinkOf(
+   return addon->GetSetting("uplinkaddress");
+ }
+ 
++bool CWebClientManager::WantsCdm(const std::string& profile) const
++{
++  ADDON::AddonPtr webapp;
++  if (!CServiceBroker::GetAddonMgr().GetAddon(profile, webapp, ADDON::AddonType::WEBAPP,
++                                              ADDON::OnlyEnabled::CHOICE_YES))
++    return false;
++
++  const auto& dependencies = webapp->GetDependencies();
++  if (std::none_of(dependencies.begin(), dependencies.end(),
++                   [](const auto& dependency) { return dependency.id == INPUTSTREAMHELPER; }))
++    return false;
++
++  ADDON::AddonPtr helper;
++  if (!CServiceBroker::GetAddonMgr().GetAddon(INPUTSTREAMHELPER, helper,
++                                              ADDON::OnlyEnabled::CHOICE_YES))
++    return false;
++
++  return CdmIn(CdmDirectory()).empty();
++}
++
++void CWebClientManager::UseCdm()
++{
++  std::unique_lock lock(m_lock);
++  if (!m_host || m_restarting || (m_state != State::READY && m_state != State::STARTING))
++    return;
++
++  if (CdmIn(CdmDirectory()) != m_clientCdm)
++    RestartClient("the Widevine CDM");
++}
++
++// m_lock held
+ void CWebClientManager::SendSoftwareVideoDecoding(const std::string& profile)
+ {
+   ADDON::AddonPtr addon;
+--- a/xbmc/cores/WebPlayer/WebClientManager.h
++++ b/xbmc/cores/WebPlayer/WebClientManager.h
+@@ -22,6 +22,7 @@
+ #include <memory>
+ #include <set>
+ #include <string>
++#include <string_view>
+ 
+ namespace ADDON
+ {
+@@ -147,6 +148,18 @@ public:
+   void DeclineVideo();
+ 
+   /*!
++   * \brief Whether a web app wants the Widevine CDM installed before it
++   * opens: it imports inputstreamhelper and pages have no CDM yet
++   */
++  bool WantsCdm(const std::string& profile) const;
++
++  /*!
++   * \brief Restart a running client that started without the CDM pages
++   * can use now
++   */
++  void UseCdm();
++
++  /*!
+    * \brief Send the frames of pages' video to the observer, none with nullptr
+    */
+   void SetVideoObserver(IWebVideoObserver* observer);
+@@ -246,7 +259,7 @@ private:
+   void OnAddonEvent(const ADDON::AddonEvent& event);
+   void Spawn();
+   void SpawnIfPreloaded();
+-  void RestartClientForVideo();
++  void RestartClient(std::string_view reason);
+   bool RestartIfDue();
+   bool ConfigureView(const std::string& profile, bool webApp, std::string& failed);
+   bool ConfigureViewFromAddon(const std::string& profile, std::string& failed);
+@@ -278,6 +291,8 @@ private:
+   State m_state{State::ABSENT};
+   bool m_restarting{false};
+   bool m_restartWhenIdle{false};
++  // the directory the running client loads its Widevine CDM from, if any
++  std::string m_clientCdm;
+   IWebViewObserver* m_observer{nullptr};
+   int m_observerCalls{0};
+   XbmcThreads::ConditionVariable m_observerCallsDone;
+--- a/xbmc/cores/WebPlayer/WebPlayer.cpp
++++ b/xbmc/cores/WebPlayer/WebPlayer.cpp
+@@ -11,13 +11,16 @@
+ #include "FileItem.h"
+ #include "ServiceBroker.h"
+ #include "WebPlayerDefs.h"
++#include "addons/AddonManager.h"
++#include "addons/IAddon.h"
++#include "addons/addoninfo/AddonType.h"
+ #include "application/ApplicationComponents.h"
+ #include "application/ApplicationPowerHandling.h"
+ #include "cores/DataCacheCore.h"
+ #include "cores/VideoPlayer/Buffers/VideoBufferDRMPRIME.h"
+ #include "cores/VideoPlayer/Interface/TimingConstants.h"
+ #include "cores/VideoPlayer/Process/ProcessInfo.h"
+-#include "cores/VideoPlayer/VideoRenderers/DebugInfo.h"
++#include "dialogs/GUIDialogBusy.h"
+ #include "dialogs/GUIDialogProgress.h"
+ #include "guilib/GUIComponent.h"
+ #include "guilib/GUIWindowManager.h"
+@@ -28,13 +31,16 @@
+ #include "input/keyboard/Key.h"
+ #include "input/keyboard/XBMC_keyboard.h"
+ #include "input/touch/generic/GenericTouchInputHandler.h"
++#include "interfaces/generic/ScriptInvocationManager.h"
+ #include "messaging/ApplicationMessenger.h"
+ #include "rendering/capture/CapturePixels.h"
+ #include "rendering/capture/CaptureRequest.h"
+ #include "rendering/capture/CaptureService.h"
+ #include "resources/LocalizeStrings.h"
+ #include "resources/ResourcesComponent.h"
++#include "threads/IRunnable.h"
+ #include "utils/StringUtils.h"
++#include "utils/URIUtils.h"
+ #include "utils/Variant.h"
+ #include "utils/log.h"
+ #include "windowing/GraphicContext.h"
+@@ -47,6 +53,9 @@
+ #include <algorithm>
+ #include <cmath>
+ #include <mutex>
++#include <string>
++#include <utility>
++#include <vector>
+ 
+ using namespace KODI::WEB;
+ 
+@@ -200,6 +209,30 @@ FilterListWait NextFilterListWait(const
+   return wait;
+ }
+ 
++// inputstreamhelper's Widevine check, run to its end
++class CCdmCheck : public IRunnable
++{
++public:
++  explicit CCdmCheck(ADDON::AddonPtr helper)
++    : m_helper(std::move(helper)),
++      m_script(m_helper->LibPath()),
++      m_arguments{URIUtils::GetFileName(m_script), "check_inputstream", "mpd", "com.widevine.alpha"}
++  {
++  }
++
++  void Run() override
++  {
++    CScriptInvocationManager::GetInstance().ExecuteSync(m_script, m_helper, m_arguments);
++  }
++
++  void Cancel() override { CScriptInvocationManager::GetInstance().Stop(m_script); }
++
++private:
++  ADDON::AddonPtr m_helper;
++  std::string m_script;
++  std::vector<std::string> m_arguments;
++};
++
+ } // unnamed namespace
+ 
+ CWebPlayer::CWebPlayer(IPlayerCallback& callback)
+@@ -266,7 +299,13 @@ bool CWebPlayer::OpenFile(const CFileIte
+   m_closedWhileOpening = false;
+   playLock.unlock();
+ 
+-  if (!m_manager->RequestView(m_profile, *this) || !AwaitFilterLists())
++  CheckCdm();
++
++  playLock.lock();
++  const bool closed = m_closedWhileOpening;
++  playLock.unlock();
++
++  if (closed || !m_manager->RequestView(m_profile, *this) || !AwaitFilterLists())
+   {
+     playLock.lock();
+     m_opening = false;
+@@ -1075,6 +1114,28 @@ bool CWebPlayer::ConfigureRenderer(const
+   return true;
+ }
+ 
++// inputstreamhelper offers to install the Widevine CDM a web app needs before
++// the client starts with it; the app opens whatever the user decides
++void CWebPlayer::CheckCdm()
++{
++  ADDON::AddonPtr helper;
++  if (m_manager->WantsCdm(m_profile) &&
++      CServiceBroker::GetAddonMgr().GetAddon(INPUTSTREAMHELPER, helper, ADDON::AddonType::SCRIPT,
++                                             ADDON::OnlyEnabled::CHOICE_YES))
++  {
++    CLog::Log(LOGINFO, "CWebPlayer::{}: {} checks the Widevine CDM for {}", __FUNCTION__,
++              INPUTSTREAMHELPER, m_profile);
++
++    // the busy dialog keeps Kodi drawing and steps back for the script's own dialogs
++    CCdmCheck check(std::move(helper));
++    if (!CGUIDialogBusy::Wait(&check, 0, true))
++      CLog::Log(LOGINFO, "CWebPlayer::{}: the Widevine CDM check was cancelled", __FUNCTION__);
++  }
++
++  // a CDM may also have come or gone since the client started
++  m_manager->UseCdm();
++}
++
+ // a web app never opens without its shared content filter lists; the user
+ // waits while they are fetched and prepared, or cancels
+ bool CWebPlayer::AwaitFilterLists()
+--- a/xbmc/cores/WebPlayer/WebPlayer.h
++++ b/xbmc/cores/WebPlayer/WebPlayer.h
+@@ -150,6 +150,7 @@ private:
+   bool DisplayAsleep() const;
+   void StopFromClient(bool error = false);
+   void EndFilterListWait();
++  void CheckCdm();
+   bool AwaitFilterLists();
+ 
+   std::unique_ptr<CProcessInfo> m_processInfo;
+--- a/xbmc/cores/WebPlayer/WebPlayerDefs.h
++++ b/xbmc/cores/WebPlayer/WebPlayerDefs.h
+@@ -35,6 +35,9 @@ constexpr const char* PROPERTY_PROFILE =
+ //! \brief The profile of plain browsing
+ constexpr const char* DEFAULT_PROFILE = "default";
+ 
++//! \brief The add-on that installs the Widevine CDM for a web app importing it
++constexpr const char* INPUTSTREAMHELPER = "script.module.inputstreamhelper";
++
+ //! \brief \p url as the log shows it: without credentials, query, fragment and inline data
+ inline std::string UrlForLog(const std::string& url)
+ {
+--- a/xbmc/cores/WebPlayer/test/TestWebClientManager.cpp
++++ b/xbmc/cores/WebPlayer/test/TestWebClientManager.cpp
+@@ -8,6 +8,7 @@
+ 
+ #include "LangInfo.h"
+ #include "ServiceBroker.h"
++#include "addons/AddonManager.h"
+ #include "cores/WebPlayer/IWebHost.h"
+ #include "cores/WebPlayer/WebClientManager.h"
+ #include "dialogs/GUIDialogKaiToast.h"
+@@ -36,6 +37,7 @@ namespace
+ 
+ constexpr const char* PROFILE = "manager-test";
+ constexpr const char* URL = "https://example.invalid/app";
++constexpr const char* CDM_ADDON = "special://home/addons/inputstream.adaptive/";
+ 
+ class CFakeHost : public IWebHost
+ {
+@@ -47,8 +49,12 @@ public:
+     return capability == WebCapability::VIEW_FRAMES && showsFrames;
+   }
+   bool IsValidName(const std::string&) const override { return true; }
+-  void StartEngine(const std::string&) override { ++startEngine; }
+-  void StopEngine() override {}
++  void StartEngine(const std::string& cdm) override
++  {
++    ++startEngine;
++    startEngineCdm.push_back(cdm);
++  }
++  void StopEngine() override { ++stopEngine; }
+   bool EngineOutdated() const override { return outdated; }
+   void WantView(const std::string& profile, const std::string&) override
+   {
+@@ -98,6 +104,8 @@ public:
+   bool opensScripts{true};
+   bool opensFilters{true};
+   int startEngine{0};
++  int stopEngine{0};
++  std::vector<std::string> startEngineCdm;
+   std::vector<std::string> scripts;
+   std::vector<std::string> filters;
+   std::vector<std::string> wanted;
+@@ -186,6 +194,12 @@ protected:
+     m_manager.Stop();
+     chmod((m_root + "filters").c_str(), S_IRWXU);
+     std::filesystem::remove_all(m_root);
++    const std::string addon = CSpecialProtocol::TranslatePath(CDM_ADDON);
++    if (std::filesystem::exists(addon))
++    {
++      std::filesystem::remove_all(addon);
++      CServiceBroker::GetAddonMgr().FindAddons();
++    }
+     ToastQueue::TakeNotifications();
+     CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Clear();
+   }
+@@ -210,7 +224,47 @@ protected:
+     EXPECT_EQ(notifications.front().description, m_player.errorMessage);
+   }
+ 
++  void InstallCdm()
++  {
++    m_cdmDir = m_root + "cdm/";
++    std::filesystem::create_directories(m_cdmDir);
++    std::ofstream(m_cdmDir + "libwidevinecdm.so") << "the widevine CDM";
++
++    const std::string addon = CSpecialProtocol::TranslatePath(CDM_ADDON);
++    std::filesystem::remove_all(addon);
++    std::filesystem::create_directories(addon + "resources");
++    std::ofstream(addon + "addon.xml") << R"(<addon id="inputstream.adaptive" name="Adaptive"
++      version="21.0.0" provider-name="test">
++  <extension point="kodi.inputstream" library="libinputstream.adaptive.so"/>
++  <extension point="kodi.addon.metadata">
++    <platform>all</platform>
++  </extension>
++</addon>)";
++    std::ofstream(addon + "resources/settings.xml") << R"(<settings version="1">
++  <section id="adaptive">
++    <category id="adaptive">
++      <group id="1">
++        <setting id="DECRYPTERPATH" type="string">
++          <default></default>
++          <control type="edit" format="string"/>
++        </setting>
++      </group>
++    </category>
++  </section>
++</settings>)";
++    const std::string profile =
++        CSpecialProtocol::TranslatePath("special://profile/addon_data/inputstream.adaptive/");
++    std::filesystem::create_directories(profile);
++    std::ofstream(profile + "settings.xml")
++        << "<settings version=\"1\">\n"
++        << "  <setting id=\"DECRYPTERPATH\">" << m_cdmDir << "</setting>\n"
++        << "</settings>\n";
++
++    CServiceBroker::GetAddonMgr().FindAddons();
++  }
++
+   std::string m_root;
++  std::string m_cdmDir;
+   CWebClientManager m_manager;
+   CFakeHost* m_host{nullptr};
+   CFakePlayer m_player{m_manager};
+@@ -491,3 +545,26 @@ TEST_F(TestWebClientManager, AViewTheEng
+   EXPECT_EQ(m_manager.GetState(), CWebClientManager::State::FAILED);
+   EXPECT_TRUE(ToastQueue::TakeNotifications().empty());
+ }
++
++TEST_F(TestWebClientManager, AReplacedCdmLibraryRestartsTheClient)
++{
++  InstallCdm();
++
++  OpenView();
++  EXPECT_EQ(m_host->startEngine, 1);
++  EXPECT_EQ(m_host->startEngineCdm, std::vector<std::string>{m_cdmDir});
++
++  std::ofstream(m_cdmDir + "libwidevinecdm.so") << "an updated widevine CDM";
++
++  m_manager.UseCdm();
++
++  EXPECT_EQ(m_host->stopEngine, 1);
++
++  m_manager.OnEngineExited(true, "exited with status 1");
++  ASSERT_TRUE(m_manager.RequestView(PROFILE, m_player));
++  EXPECT_EQ(m_host->startEngine, 2);
++
++  m_manager.OnEngineReady();
++  m_manager.OnViewCreated(PROFILE);
++  EXPECT_EQ(m_player.available, 2);
++}

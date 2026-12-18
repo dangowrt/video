@@ -1,0 +1,57 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Daniel Golle <daniel@makrotopia.org>
+Date: Tue, 3 Nov 2026 17:06:39 +0000
+Subject: [PATCH] [dialogs] Let a derived keyboard dialog choose its window
+
+A keyboard dialog derived from CGUIDialogKeyboardGeneric passes its
+own window id and XML file to a protected constructor, and
+ShowAndGetInput() looks the dialog up by the id of the instance it is
+called on.
+
+Signed-off-by: Daniel Golle <daniel@makrotopia.org>
+---
+ xbmc/dialogs/GUIDialogKeyboardGeneric.cpp | 14 ++++++++++----
+ xbmc/dialogs/GUIDialogKeyboardGeneric.h   |  2 ++
+ 2 files changed, 12 insertions(+), 4 deletions(-)
+
+--- a/xbmc/dialogs/GUIDialogKeyboardGeneric.cpp
++++ b/xbmc/dialogs/GUIDialogKeyboardGeneric.cpp
+@@ -123,9 +123,14 @@ private:
+ };
+ 
+ CGUIDialogKeyboardGeneric::CGUIDialogKeyboardGeneric()
+-: CGUIDialog(WINDOW_DIALOG_KEYBOARD, "DialogKeyboard.xml")
+-, CGUIKeyboard()
+-, m_pCharCallback(NULL)
++  : CGUIDialogKeyboardGeneric(WINDOW_DIALOG_KEYBOARD, "DialogKeyboard.xml")
++{
++}
++
++CGUIDialogKeyboardGeneric::CGUIDialogKeyboardGeneric(int id, const std::string& xmlFile)
++  : CGUIDialog(id, xmlFile),
++    CGUIKeyboard(),
++    m_pCharCallback(NULL)
+ {
+   m_bIsConfirmed = false;
+   m_bShift = false;
+@@ -704,7 +709,8 @@ void CGUIDialogKeyboardGeneric::Cancel()
+ 
+ bool CGUIDialogKeyboardGeneric::ShowAndGetInput(char_callback_t pCallback, const std::string &initialString, std::string &typedString, const std::string &heading, bool bHiddenInput)
+ {
+-  CGUIDialogKeyboardGeneric *pKeyboard = CServiceBroker::GetGUI()->GetWindowManager().GetWindow<CGUIDialogKeyboardGeneric>(WINDOW_DIALOG_KEYBOARD);
++  CGUIDialogKeyboardGeneric* pKeyboard =
++      CServiceBroker::GetGUI()->GetWindowManager().GetWindow<CGUIDialogKeyboardGeneric>(GetID());
+ 
+   if (!pKeyboard)
+     return false;
+--- a/xbmc/dialogs/GUIDialogKeyboardGeneric.h
++++ b/xbmc/dialogs/GUIDialogKeyboardGeneric.h
+@@ -45,6 +45,8 @@ class CGUIDialogKeyboardGeneric : public
+     bool IsInputHidden() const { return m_hiddenInput; }
+ 
+   protected:
++    CGUIDialogKeyboardGeneric(int id, const std::string& xmlFile);
++
+     void OnWindowLoaded() override;
+     void OnInitWindow() override;
+     bool OnAction(const CAction &action) override;

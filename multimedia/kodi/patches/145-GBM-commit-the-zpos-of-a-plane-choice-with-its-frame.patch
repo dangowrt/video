@@ -1,0 +1,564 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Daniel Golle <daniel@makrotopia.org>
+Date: Thu, 17 Dec 2026 10:06:03 +0000
+Subject: [PATCH] GBM: commit the zpos of a plane choice with its frame
+
+FindVideoAndGuiPlane() stacks the GUI plane above the video plane by
+writing zpos with drmModeObjectSetProperty(), a commit of its own for
+each plane, ahead of the atomic request that brings the first video
+frame. Between those commits the display shows the old buffers in the
+new order.
+
+MoveOnTopOf() records the levels, and the next atomic request carries
+them together with the buffers of the planes they belong to. A
+test-only commit of the levels at the time of the choice rejects a pair
+the driver refuses, as the failed write did. The levels stay pending
+while a request falls back to the last successful one, and a level its
+plane already has is left out. StackPlaneLevels() computes the levels
+from plain values, which the unit tests cover.
+
+Signed-off-by: Daniel Golle <daniel@makrotopia.org>
+---
+ xbmc/windowing/gbm/drm/CMakeLists.txt         |   6 +
+ xbmc/windowing/gbm/drm/DRMAtomic.cpp          |  35 ++++++
+ xbmc/windowing/gbm/drm/DRMAtomic.h            |   6 +
+ xbmc/windowing/gbm/drm/DRMPlane.cpp           |  82 +++++---------
+ xbmc/windowing/gbm/drm/DRMPlane.h             |   6 +-
+ xbmc/windowing/gbm/drm/DRMPlaneStack.cpp      |  55 +++++++++
+ xbmc/windowing/gbm/drm/DRMPlaneStack.h        |  47 ++++++++
+ xbmc/windowing/gbm/drm/DRMUtils.cpp           |  18 ++-
+ xbmc/windowing/gbm/drm/DRMUtils.h             |   7 ++
+ xbmc/windowing/gbm/drm/test/CMakeLists.txt    |   4 +
+ .../gbm/drm/test/TestDRMPlaneStack.cpp        | 106 ++++++++++++++++++
+ 11 files changed, 316 insertions(+), 56 deletions(-)
+ create mode 100644 xbmc/windowing/gbm/drm/DRMPlaneStack.cpp
+ create mode 100644 xbmc/windowing/gbm/drm/DRMPlaneStack.h
+ create mode 100644 xbmc/windowing/gbm/drm/test/CMakeLists.txt
+ create mode 100644 xbmc/windowing/gbm/drm/test/TestDRMPlaneStack.cpp
+
+--- a/xbmc/windowing/gbm/drm/CMakeLists.txt
++++ b/xbmc/windowing/gbm/drm/CMakeLists.txt
+@@ -5,6 +5,7 @@ set(SOURCES DRMAtomic.cpp
+             DRMLegacy.cpp
+             DRMObject.cpp
+             DRMPlane.cpp
++            DRMPlaneStack.cpp
+             DRMUtils.cpp
+             OffScreenModeSetting.cpp)
+ 
+@@ -15,7 +16,12 @@ set(HEADERS DRMAtomic.h
+             DRMLegacy.h
+             DRMObject.h
+             DRMPlane.h
++            DRMPlaneStack.h
+             DRMUtils.h
+             OffScreenModeSetting.h)
+ 
+ core_add_library(windowing_gbm_drm)
++
++if(ENABLE_TESTING)
++  add_subdirectory(test)
++endif()
+--- a/xbmc/windowing/gbm/drm/DRMAtomic.cpp
++++ b/xbmc/windowing/gbm/drm/DRMAtomic.cpp
+@@ -31,6 +31,8 @@ using namespace KODI::WINDOWING::GBM;
+ 
+ void CDRMAtomic::DrmAtomicCommit(int fb_id, int flags, bool rendered, bool videoLayer)
+ {
++  bool carriesLevels = AddPlaneLevels(*m_req, m_plane_levels);
++
+   if (m_old_crtc != nullptr)
+   {
+     if (m_old_crtc->GetId() != m_crtc->GetId())
+@@ -132,6 +134,7 @@ void CDRMAtomic::DrmAtomicCommit(int fb_
+                strerror(errno));
+ 
+     ret = UseLastRequest() ? 0 : -1;
++    carriesLevels = false;
+ 
+     // update the old atomic request with the new fb id to avoid tearing
+     if (ret == 0 && rendered)
+@@ -161,6 +164,8 @@ void CDRMAtomic::DrmAtomicCommit(int fb_
+     // after Disable()). Without this, stale cached values cause
+     // incorrect plane cleanup on subsequent video playback.
+     m_req->CacheProperties();
++    if (carriesLevels)
++      m_plane_levels.clear();
+ 
+     while (m_atomicRequestQueue.size() > 1)
+       m_atomicRequestQueue.pop_front();
+@@ -348,6 +353,36 @@ bool CDRMAtomic::TestProperties(CDRMObje
+   return drmModeAtomicCommit(m_fd, request.Get(), DRM_MODE_ATOMIC_TEST_ONLY, nullptr) == 0;
+ }
+ 
++bool CDRMAtomic::AddPlaneLevels(CDRMAtomicRequest& request, const PlaneLevels& levels)
++{
++  for (const auto& plane : m_planes)
++  {
++    const auto level = levels.find(plane->GetId());
++    if (level == levels.end() || plane->GetPropertyValue("zpos") == level->second)
++      continue;
++
++    if (!request.AddProperty(plane.get(), "zpos", level->second))
++      return false;
++  }
++
++  return true;
++}
++
++bool CDRMAtomic::TestPlaneLevels(const PlaneLevels& levels)
++{
++  CDRMAtomicRequest request;
++  if (!AddPlaneLevels(request, levels))
++    return false;
++
++  if (drmModeAtomicCommit(m_fd, request.Get(), DRM_MODE_ATOMIC_TEST_ONLY, nullptr) < 0)
++  {
++    CLog::LogF(LOGDEBUG, "test commit of zpos levels failed: {}", strerror(errno));
++    return false;
++  }
++
++  return true;
++}
++
+ CDRMAtomic::CDRMAtomicRequest::CDRMAtomicRequest() : m_atomicRequest(drmModeAtomicAlloc())
+ {
+ }
+--- a/xbmc/windowing/gbm/drm/DRMAtomic.h
++++ b/xbmc/windowing/gbm/drm/DRMAtomic.h
+@@ -47,6 +47,9 @@ public:
+   // connector required. Used to decide atomic-vs-legacy before falling back.
+   static bool SupportsAtomicModesetting();
+ 
++protected:
++  bool TestPlaneLevels(const PlaneLevels& levels) override;
++
+ private:
+   void DrmAtomicCommit(int fb_id, int flags, bool rendered, bool videoLayer);
+   bool UseLastRequest();
+@@ -88,6 +91,9 @@ private:
+     std::unique_ptr<drmModeAtomicReq, DrmModeAtomicReqDeleter> m_atomicRequest;
+   };
+ 
++  //! \brief Add the levels that differ from what the planes have
++  bool AddPlaneLevels(CDRMAtomicRequest& request, const PlaneLevels& levels);
++
+   CDRMAtomicRequest* m_req = nullptr;
+   std::deque<std::unique_ptr<CDRMAtomicRequest>> m_atomicRequestQueue;
+ };
+--- a/xbmc/windowing/gbm/drm/DRMPlane.cpp
++++ b/xbmc/windowing/gbm/drm/DRMPlane.cpp
+@@ -152,69 +152,43 @@ bool CDRMPlane::Check(
+   return true;
+ }
+ 
+-bool CDRMPlane::MoveOnTopOf(CDRMPlane* other)
++PlaneZpos CDRMPlane::GetZpos(const PlaneLevels& levels)
+ {
+-  if (other == nullptr)
+-    return false;
+-
+-  const bool zpos_available = SupportsProperty("zpos") && other->SupportsProperty("zpos");
+-
+-  const uint64_t zpos = GetPropertyValue("zpos").value_or(0);
+-  const uint64_t other_zpos = other->GetPropertyValue("zpos").value_or(0);
+-
+-  const bool zpos_immutable = IsPropertyImmutable("zpos").value_or(true);
+-  const bool other_zpos_immutable = other->IsPropertyImmutable("zpos").value_or(true);
+-
+-  const auto [zpos_min, zpos_max] =
++  const auto [min, max] =
+       GetRangePropertyLimits("zpos").value_or(std::pair<uint64_t, uint64_t>(0, 0));
+-  const auto [other_zpos_min, other_zpos_max] =
+-      other->GetRangePropertyLimits("zpos").value_or(std::pair<uint64_t, uint64_t>(0, 0));
++  const auto level = levels.find(GetId());
+ 
+-  CLog::LogF(LOGDEBUG, "zpos_available: {}", zpos_available);
+-  CLog::LogF(LOGDEBUG, "plane {} zpos: {}[{}-{}], immutable: {}", GetId(), zpos, zpos_min, zpos_max,
+-             zpos_immutable);
+-  CLog::LogF(LOGDEBUG, "plane {} zpos: {}[{}-{}], immutable: {}", other->GetId(), other_zpos,
+-             other_zpos_min, other_zpos_max, other_zpos_immutable);
++  return {.id = GetId(),
++          .available = SupportsProperty("zpos"),
++          .immutable = IsPropertyImmutable("zpos").value_or(true),
++          .level = level != levels.end() ? level->second : GetPropertyValue("zpos").value_or(0),
++          .min = min,
++          .max = max};
++}
+ 
+-  if (zpos > other_zpos)
+-    return true;
++bool CDRMPlane::MoveOnTopOf(CDRMPlane* other, PlaneLevels& levels)
++{
++  if (other == nullptr)
++    return false;
+ 
+-  if (!zpos_available && GetId() > other->GetId())
+-    return true;
++  const PlaneZpos top = GetZpos(levels);
++  const PlaneZpos bottom = other->GetZpos(levels);
+ 
+-  if (!other_zpos_immutable && zpos_immutable && zpos > other_zpos_min)
+-  {
+-    if (other->SetProperty("zpos", other_zpos_min))
+-    {
+-      CLog::LogF(LOGDEBUG, "moving down plane {}, zpos [{}->{}] under plane {} zpos {}",
+-                 other->GetId(), other_zpos, other_zpos_min, GetId(), zpos);
+-      return true;
+-    }
+-    return false;
+-  }
++  CLog::LogF(LOGDEBUG, "zpos_available: {}", top.available && bottom.available);
++  CLog::LogF(LOGDEBUG, "plane {} zpos: {}[{}-{}], immutable: {}", top.id, top.level, top.min,
++             top.max, top.immutable);
++  CLog::LogF(LOGDEBUG, "plane {} zpos: {}[{}-{}], immutable: {}", bottom.id, bottom.level,
++             bottom.min, bottom.max, bottom.immutable);
+ 
+-  if (other_zpos_immutable && !zpos_immutable && zpos_max > other_zpos)
+-  {
+-    if (SetProperty("zpos", zpos_max))
+-    {
+-      CLog::LogF(LOGDEBUG, "moving up plane {}, zpos [{}->{}] on top of plane {} zpos {}", GetId(),
+-                 zpos, zpos_max, other->GetId(), other_zpos);
+-      return true;
+-    }
++  const std::optional<PlaneLevels> moved = StackPlaneLevels(bottom, top);
++  if (!moved)
+     return false;
+-  }
+ 
+-  if (!other_zpos_immutable && !zpos_immutable && zpos_max > other_zpos_min)
++  for (const auto& [id, level] : *moved)
+   {
+-    bool success = SetProperty("zpos", zpos_max) && other->SetProperty("zpos", other_zpos_min);
+-    if (success)
+-    {
+-      CLog::LogF(LOGDEBUG,
+-                 "moving up plane {} zpos [{}->{}] and moving down plane {} zpos [{}->{}]", GetId(),
+-                 zpos, zpos_max, other->GetId(), other_zpos, other_zpos_min);
+-    }
+-    return success;
++    CLog::LogF(LOGDEBUG, "moving plane {} to zpos {}", id, level);
++    levels[id] = level;
+   }
+ 
+-  return false;
++  return true;
+ }
+--- a/xbmc/windowing/gbm/drm/DRMPlane.h
++++ b/xbmc/windowing/gbm/drm/DRMPlane.h
+@@ -10,6 +10,7 @@
+ 
+ #include "DRMCrtc.h"
+ #include "DRMObject.h"
++#include "DRMPlaneStack.h"
+ 
+ #include <map>
+ 
+@@ -53,7 +54,10 @@ public:
+   bool SupportsFormatAndModifier(uint32_t format, uint64_t modifier);
+   bool Check(
+       uint64_t w, uint64_t h, uint32_t format, uint64_t modifier, CDRMCrtc* crtc, PlaneType type);
+-  bool MoveOnTopOf(CDRMPlane* other);
++  //! \brief The zpos of this plane, at the level in levels when it has one there
++  PlaneZpos GetZpos(const PlaneLevels& levels);
++  //! \brief Add to levels what puts this plane above the other one
++  bool MoveOnTopOf(CDRMPlane* other, PlaneLevels& levels);
+ 
+ private:
+   struct DrmModePlaneDeleter
+--- /dev/null
++++ b/xbmc/windowing/gbm/drm/DRMPlaneStack.cpp
+@@ -0,0 +1,55 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "DRMPlaneStack.h"
++
++using namespace KODI::WINDOWING::GBM;
++
++namespace
++{
++
++void MovePlane(PlaneLevels& levels, const PlaneZpos& plane, uint64_t level)
++{
++  if (plane.level != level)
++    levels[plane.id] = level;
++}
++
++} // unnamed namespace
++
++std::optional<PlaneLevels> KODI::WINDOWING::GBM::StackPlaneLevels(const PlaneZpos& bottom,
++                                                                  const PlaneZpos& top)
++{
++  PlaneLevels levels;
++
++  if (top.level > bottom.level)
++    return levels;
++
++  if (!(top.available && bottom.available) && top.id > bottom.id)
++    return levels;
++
++  if (!bottom.immutable && top.immutable && top.level > bottom.min)
++  {
++    MovePlane(levels, bottom, bottom.min);
++    return levels;
++  }
++
++  if (bottom.immutable && !top.immutable && top.max > bottom.level)
++  {
++    MovePlane(levels, top, top.max);
++    return levels;
++  }
++
++  if (!bottom.immutable && !top.immutable && top.max > bottom.min)
++  {
++    MovePlane(levels, top, top.max);
++    MovePlane(levels, bottom, bottom.min);
++    return levels;
++  }
++
++  return {};
++}
+--- /dev/null
++++ b/xbmc/windowing/gbm/drm/DRMPlaneStack.h
+@@ -0,0 +1,47 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include <cstdint>
++#include <map>
++#include <optional>
++
++namespace KODI
++{
++namespace WINDOWING
++{
++namespace GBM
++{
++
++/*!
++ * \brief The zpos property of a plane
++ */
++struct PlaneZpos
++{
++  uint32_t id{0};
++  bool available{false};
++  bool immutable{true};
++  uint64_t level{0};
++  uint64_t min{0};
++  uint64_t max{0};
++};
++
++//! \brief zpos levels to set, by plane id
++using PlaneLevels = std::map<uint32_t, uint64_t>;
++
++/*!
++ * \brief The levels that put one plane above another
++ * \return the levels to set, none for a plane that keeps its level, or nullopt
++ *         when the planes cannot be stacked that way
++ */
++std::optional<PlaneLevels> StackPlaneLevels(const PlaneZpos& bottom, const PlaneZpos& top);
++
++} // namespace GBM
++} // namespace WINDOWING
++} // namespace KODI
+--- a/xbmc/windowing/gbm/drm/DRMUtils.cpp
++++ b/xbmc/windowing/gbm/drm/DRMUtils.cpp
+@@ -287,6 +287,21 @@ bool CDRMUtils::FindVideoPlane(uint32_t
+   return false;
+ }
+ 
++bool CDRMUtils::SetPlaneLevels(PlaneLevels levels)
++{
++  if (!TestPlaneLevels(levels))
++    return false;
++
++  m_plane_levels = std::move(levels);
++  return true;
++}
++
++bool CDRMUtils::StackPlanes(CDRMPlane* bottom, CDRMPlane* top)
++{
++  PlaneLevels levels = m_plane_levels;
++  return top->MoveOnTopOf(bottom, levels) && SetPlaneLevels(std::move(levels));
++}
++
+ bool CDRMUtils::FindVideoAndGuiPlane(uint32_t format,
+                                      uint64_t modifier,
+                                      uint64_t width,
+@@ -333,7 +348,7 @@ bool CDRMUtils::FindVideoAndGuiPlane(uin
+       {
+         if (video_plane->GetId() == gui_plane->GetId() ||
+             !video_plane->Check(width, height, format, modifier, crtc, PLANE_TYPE_ANY) ||
+-            !gui_plane->MoveOnTopOf(video_plane.get()))
++            !StackPlanes(video_plane.get(), gui_plane.get()))
+           continue;
+ 
+         gui_plane->SetFormat(m_gui_plane->GetFormat());
+@@ -781,6 +796,7 @@ void CDRMUtils::DestroyDrm()
+   m_orig_crtc = nullptr;
+   m_video_plane = nullptr;
+   m_gui_plane = nullptr;
++  m_plane_levels.clear();
+ }
+ 
+ RESOLUTION_INFO CDRMUtils::GetResolutionInfo(drmModeModeInfoPtr mode)
+--- a/xbmc/windowing/gbm/drm/DRMUtils.h
++++ b/xbmc/windowing/gbm/drm/DRMUtils.h
+@@ -94,6 +94,8 @@ public:
+ protected:
+   bool OpenDrm(bool needConnector);
+   drm_fb* DrmFbGetFromBo(struct gbm_bo* bo);
++  //! \brief Whether the display takes the zpos levels; shows nothing of them
++  virtual bool TestPlaneLevels(const PlaneLevels& levels) { return levels.empty(); }
+ 
+   int m_fd{-1};
+   CDRMConnector* m_connector{nullptr};
+@@ -103,6 +105,8 @@ protected:
+   CDRMCrtc* m_orig_crtc{nullptr};
+   CDRMPlane* m_video_plane{nullptr};
+   CDRMPlane* m_gui_plane{nullptr};
++  // zpos levels of a plane choice, for the next commit to carry
++  PlaneLevels m_plane_levels;
+   drmModeModeInfo* m_mode = nullptr;
+ 
+   int m_width = 0;
+@@ -114,6 +118,9 @@ protected:
+   std::vector<std::unique_ptr<CDRMPlane>> m_planes;
+ 
+ private:
++  //! \brief Keep the levels for the next commit when the display takes them
++  bool SetPlaneLevels(PlaneLevels levels);
++  bool StackPlanes(CDRMPlane* bottom, CDRMPlane* top);
+   bool FindConnector();
+   bool FindEncoder();
+   bool FindCrtc();
+--- /dev/null
++++ b/xbmc/windowing/gbm/drm/test/CMakeLists.txt
+@@ -0,0 +1,4 @@
++set(SOURCES TestDRMPlaneStack.cpp)
++set(HEADERS)
++
++core_add_test_library(windowing_gbm_drm_test)
+--- /dev/null
++++ b/xbmc/windowing/gbm/drm/test/TestDRMPlaneStack.cpp
+@@ -0,0 +1,106 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "windowing/gbm/drm/DRMPlaneStack.h"
++
++#include <gtest/gtest.h>
++
++using namespace KODI::WINDOWING::GBM;
++
++namespace
++{
++
++constexpr uint32_t LOWER_ID = 31;
++constexpr uint32_t UPPER_ID = 37;
++
++PlaneZpos Mutable(uint32_t id, uint64_t level, uint64_t min, uint64_t max)
++{
++  return {.id = id, .available = true, .immutable = false, .level = level, .min = min, .max = max};
++}
++
++PlaneZpos Immutable(uint32_t id, uint64_t level)
++{
++  PlaneZpos zpos = Mutable(id, level, level, level);
++  zpos.immutable = true;
++  return zpos;
++}
++
++PlaneZpos WithoutZpos(uint32_t id)
++{
++  return {.id = id};
++}
++
++} // unnamed namespace
++
++TEST(TestDRMPlaneStack, PairAlreadyStackedKeepsItsLevels)
++{
++  const auto levels = StackPlaneLevels(Mutable(LOWER_ID, 0, 0, 2), Mutable(UPPER_ID, 1, 0, 2));
++
++  ASSERT_TRUE(levels.has_value());
++  EXPECT_TRUE(levels->empty());
++}
++
++TEST(TestDRMPlaneStack, PairOfMutablePlanesMovesToTheEndsOfTheirRanges)
++{
++  const auto levels = StackPlaneLevels(Mutable(LOWER_ID, 1, 0, 2), Mutable(UPPER_ID, 0, 0, 2));
++
++  ASSERT_TRUE(levels.has_value());
++  EXPECT_EQ(*levels, (PlaneLevels{{LOWER_ID, 0}, {UPPER_ID, 2}}));
++}
++
++TEST(TestDRMPlaneStack, PairLeavesOutThePlaneAlreadyAtItsEnd)
++{
++  const auto bottomStays = StackPlaneLevels(Mutable(LOWER_ID, 0, 0, 2), Mutable(UPPER_ID, 0, 0, 2));
++  ASSERT_TRUE(bottomStays.has_value());
++  EXPECT_EQ(*bottomStays, (PlaneLevels{{UPPER_ID, 2}}));
++
++  const auto topStays = StackPlaneLevels(Mutable(LOWER_ID, 2, 0, 2), Mutable(UPPER_ID, 2, 0, 2));
++  ASSERT_TRUE(topStays.has_value());
++  EXPECT_EQ(*topStays, (PlaneLevels{{LOWER_ID, 0}}));
++}
++
++TEST(TestDRMPlaneStack, PairMovesOnlyTheMutablePlane)
++{
++  const auto below = StackPlaneLevels(Mutable(LOWER_ID, 1, 0, 2), Immutable(UPPER_ID, 1));
++  ASSERT_TRUE(below.has_value());
++  EXPECT_EQ(*below, (PlaneLevels{{LOWER_ID, 0}}));
++
++  const auto above = StackPlaneLevels(Immutable(LOWER_ID, 1), Mutable(UPPER_ID, 0, 0, 2));
++  ASSERT_TRUE(above.has_value());
++  EXPECT_EQ(*above, (PlaneLevels{{UPPER_ID, 2}}));
++}
++
++TEST(TestDRMPlaneStack, PairWithoutRoomCannotBeStacked)
++{
++  EXPECT_FALSE(StackPlaneLevels(Mutable(LOWER_ID, 0, 0, 2), Immutable(UPPER_ID, 0)).has_value());
++  EXPECT_FALSE(StackPlaneLevels(Immutable(LOWER_ID, 2), Mutable(UPPER_ID, 0, 0, 2)).has_value());
++  EXPECT_FALSE(StackPlaneLevels(Immutable(LOWER_ID, 1), Immutable(UPPER_ID, 1)).has_value());
++  EXPECT_FALSE(StackPlaneLevels(Immutable(UPPER_ID, 1), Immutable(LOWER_ID, 0)).has_value());
++}
++
++TEST(TestDRMPlaneStack, PairWithCollapsedRanges)
++{
++  const PlaneZpos low = Mutable(LOWER_ID, 0, 0, 0);
++  const PlaneZpos high = Mutable(UPPER_ID, 1, 1, 1);
++
++  const auto apart = StackPlaneLevels(low, high);
++  ASSERT_TRUE(apart.has_value());
++  EXPECT_TRUE(apart->empty());
++
++  EXPECT_FALSE(StackPlaneLevels(high, low).has_value());
++  EXPECT_FALSE(StackPlaneLevels(Mutable(LOWER_ID, 1, 1, 1), high).has_value());
++}
++
++TEST(TestDRMPlaneStack, PairWithoutZposStacksByPlaneId)
++{
++  const auto ordered = StackPlaneLevels(WithoutZpos(LOWER_ID), WithoutZpos(UPPER_ID));
++  ASSERT_TRUE(ordered.has_value());
++  EXPECT_TRUE(ordered->empty());
++
++  EXPECT_FALSE(StackPlaneLevels(WithoutZpos(UPPER_ID), WithoutZpos(LOWER_ID)).has_value());
++}

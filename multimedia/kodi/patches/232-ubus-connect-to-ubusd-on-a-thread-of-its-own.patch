@@ -1,0 +1,1351 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Daniel Golle <daniel@makrotopia.org>
+Date: Mon, 7 Dec 2026 17:16:37 +0000
+Subject: [PATCH] ubus: connect to ubusd on a thread of its own
+
+CUbusConnection runs libubox's uloop on one thread and keeps a libubus
+connection there, which libubus opens once ubusd is up and opens again
+after ubusd restarts, trying once a second. Objects, subscriptions,
+object watches and connection hooks are registered from any thread and
+carried over to every new connection; a call is queued to the thread
+through an eventfd and answered there, and a handler may defer its
+reply. A watch hands its caller the lookup signature of a named object
+whenever that object exists, at connect and on ubus.object.add, and
+nothing once ubus.object.remove or the loss of the connection takes it
+away; the signature holds the methods ubusd's ACL grants the caller. A
+reply deferred on a connection is void once that connection is lost,
+which the hooks report before anything of the next connection is handed
+out. Stop() sends what is queued and waits for ubusd to answer one more
+request before it closes the socket, because ubusd discards what it has
+not read of a socket it finds closed. The platform stops the connection
+in DeinitStageOne, after CApplication::Stop() and the power request that
+may follow it, and the loop leaves SIGCHLD to Kodi, which reaps its own
+children.
+
+Signed-off-by: Daniel Golle <daniel@makrotopia.org>
+---
+ xbmc/platform/linux/CMakeLists.txt     |   5 +
+ xbmc/platform/linux/PlatformLinux.cpp  |  23 +
+ xbmc/platform/linux/PlatformLinux.h    |   1 +
+ xbmc/platform/linux/UbusConnection.cpp | 987 +++++++++++++++++++++++++
+ xbmc/platform/linux/UbusConnection.h   | 251 +++++++
+ 5 files changed, 1267 insertions(+)
+ create mode 100644 xbmc/platform/linux/UbusConnection.cpp
+ create mode 100644 xbmc/platform/linux/UbusConnection.h
+
+--- a/xbmc/platform/linux/CMakeLists.txt
++++ b/xbmc/platform/linux/CMakeLists.txt
+@@ -36,6 +36,11 @@ if(TARGET ${APP_NAME_LC}::DBus)
+                       DBusUtil.h)
+ endif()
+ 
++if(TARGET ${APP_NAME_LC}::Ubus)
++  list(APPEND SOURCES UbusConnection.cpp)
++  list(APPEND HEADERS UbusConnection.h)
++endif()
++
+ if(ADDONS_CONFIGURE_AT_STARTUP)
+   add_compile_definitions(ADDONS_CONFIGURE_AT_STARTUP)
+ endif()
+--- a/xbmc/platform/linux/PlatformLinux.cpp
++++ b/xbmc/platform/linux/PlatformLinux.cpp
+@@ -23,6 +23,9 @@
+ #include "platform/linux/FDEventMonitor.h"
+ #endif
+ 
++#if defined(HAS_UBUS)
++#include "platform/linux/UbusConnection.h"
++#endif
+ #include "platform/linux/powermanagement/LinuxPowerSyscall.h"
+ 
+ // clang-format off
+@@ -91,6 +94,10 @@ bool CPlatformLinux::InitStageOne()
+ #endif
+ #endif
+ 
++#if defined(HAS_UBUS)
++  RegisterComponent(std::make_shared<KODI::UBUS::CUbusConnection>());
++#endif
++
+   RegisterPowerManagement();
+ 
+   std::string_view sink = CServiceBroker::GetAppParams()->GetAudioBackend();
+@@ -144,8 +151,24 @@ bool CPlatformLinux::InitStageOne()
+   return true;
+ }
+ 
++bool CPlatformLinux::InitStageTwo()
++{
++  if (!CPlatformPosix::InitStageTwo())
++    return false;
++
++#if defined(HAS_UBUS)
++  // from here on what the connection logs reaches the log file
++  GetComponent<KODI::UBUS::CUbusConnection>()->Start();
++#endif
++  return true;
++}
++
+ void CPlatformLinux::DeinitStageOne()
+ {
++#if defined(HAS_UBUS)
++  GetComponent<KODI::UBUS::CUbusConnection>()->Stop();
++  DeregisterComponent(typeid(KODI::UBUS::CUbusConnection));
++#endif
+ #if defined(HAS_ALSA)
+ #if !defined(HAVE_X11)
+   DeregisterComponent(typeid(CALSAHControlMonitor));
+--- a/xbmc/platform/linux/PlatformLinux.h
++++ b/xbmc/platform/linux/PlatformLinux.h
+@@ -21,6 +21,7 @@ public:
+   ~CPlatformLinux() override = default;
+ 
+   bool InitStageOne() override;
++  bool InitStageTwo() override;
+   void DeinitStageOne() override;
+ 
+   bool IsConfigureAddonsAtStartupEnabled() override;
+--- /dev/null
++++ b/xbmc/platform/linux/UbusConnection.cpp
+@@ -0,0 +1,987 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "UbusConnection.h"
++
++#include "threads/CriticalSection.h"
++#include "threads/Event.h"
++#include "utils/log.h"
++
++#include <cerrno>
++#include <cstdlib>
++#include <cstring>
++#include <list>
++#include <mutex>
++#include <set>
++#include <utility>
++
++#include <libubus.h>
++#include <sys/eventfd.h>
++#include <unistd.h>
++
++namespace KODI
++{
++namespace UBUS
++{
++
++namespace
++{
++
++constexpr const char* OBJECT_ADDED = "ubus.object.add";
++constexpr const char* OBJECT_REMOVED = "ubus.object.remove";
++
++struct TaskGone
++{
++  explicit TaskGone(std::shared_ptr<CEvent> event) : m_event(std::move(event)) {}
++  ~TaskGone() { m_event->Set(); }
++
++  std::shared_ptr<CEvent> m_event;
++};
++
++} // unnamed namespace
++
++class CUbusTaskQueue
++{
++public:
++  CUbusTaskQueue() : m_wakeFd(eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK)) {}
++
++  ~CUbusTaskQueue()
++  {
++    if (m_wakeFd >= 0)
++      close(m_wakeFd);
++  }
++
++  CUbusTaskQueue(const CUbusTaskQueue&) = delete;
++  CUbusTaskQueue& operator=(const CUbusTaskQueue&) = delete;
++
++  int WakeFd() const { return m_wakeFd; }
++
++  void Open()
++  {
++    std::unique_lock lock(m_lock);
++    m_open = true;
++  }
++
++  bool Post(std::function<void()> task)
++  {
++    std::unique_lock lock(m_lock);
++    if (!m_open)
++      return false;
++
++    Push(std::move(task));
++    return true;
++  }
++
++  // while no thread takes tasks the caller is the one at the registrations
++  bool PostOrRun(std::function<void()>& task)
++  {
++    std::unique_lock lock(m_lock);
++    if (!m_open)
++    {
++      task();
++      return false;
++    }
++
++    Push(std::move(task));
++    return true;
++  }
++
++  void Run()
++  {
++    std::unique_lock lock(m_lock);
++    RunQueued(lock);
++  }
++
++  void Close(const std::function<void()>& last)
++  {
++    std::unique_lock lock(m_lock);
++    RunQueued(lock);
++    m_open = false;
++    last();
++  }
++
++private:
++  void Push(std::function<void()> task)
++  {
++    m_tasks.push_back(std::move(task));
++    const uint64_t one = 1;
++    if (write(m_wakeFd, &one, sizeof(one)) != sizeof(one))
++      CLog::Log(LOGERROR, "CUbusTaskQueue::{}: wake failed: {}", __FUNCTION__, strerror(errno));
++  }
++
++  void RunQueued(std::unique_lock<CCriticalSection>& lock)
++  {
++    while (!m_tasks.empty())
++    {
++      std::function<void()> task = std::move(m_tasks.front());
++      m_tasks.pop_front();
++      lock.unlock();
++      task();
++      task = nullptr;
++      lock.lock();
++    }
++  }
++
++  CCriticalSection m_lock;
++  std::list<std::function<void()>> m_tasks;
++  bool m_open{false};
++  const int m_wakeFd;
++};
++
++struct CUbusConnection::Bus
++{
++  ubus_auto_conn connection{};
++  ubus_event_handler events{};
++  uloop_fd wake{};
++  void (*libConnectionLost)(ubus_context*){nullptr};
++  uloop_timeout_handler libReconnect{nullptr};
++  std::map<unsigned int, ubus_request_data> deferred;
++};
++
++struct CUbusConnection::Object
++{
++  Object(std::string objectName, std::vector<UbusMethod> objectMethods)
++    : name(std::move(objectName)),
++      methods(std::move(objectMethods))
++  {
++    typed.resize(methods.size());
++    untyped.resize(methods.size());
++    for (size_t i = 0; i < methods.size(); ++i)
++    {
++      for (const UbusArgument& argument : methods[i].arguments)
++      {
++        typed[i].push_back({argument.name.c_str(), static_cast<enum blobmsg_type>(argument.type)});
++        untyped[i].push_back({argument.name.c_str(), BLOBMSG_TYPE_UNSPEC});
++      }
++
++      ubus_method method{};
++      method.name = methods[i].name.c_str();
++      method.handler = OnMethod;
++      method.policy = typed[i].data();
++      method.n_policy = static_cast<int>(typed[i].size());
++      ubusMethods.push_back(method);
++    }
++
++    type.name = name.c_str();
++    type.methods = ubusMethods.data();
++    type.n_methods = static_cast<int>(ubusMethods.size());
++    object.name = name.c_str();
++    object.type = &type;
++    object.methods = type.methods;
++    object.n_methods = type.n_methods;
++  }
++
++  Object(const Object&) = delete;
++  Object& operator=(const Object&) = delete;
++
++  bool Parse(size_t method, blob_attr* message, std::vector<blob_attr*>& arguments) const
++  {
++    const int count = static_cast<int>(typed[method].size());
++    std::vector<blob_attr*> given(count);
++    arguments.assign(count, nullptr);
++    if (!count || !blob_len(message))
++      return true;
++
++    if (blobmsg_parse(typed[method].data(), count, arguments.data(), blob_data(message),
++                      blob_len(message)) ||
++        blobmsg_parse(untyped[method].data(), count, given.data(), blob_data(message),
++                      blob_len(message)))
++      return false;
++
++    for (int i = 0; i < count; ++i)
++    {
++      if (given[i] && !arguments[i])
++        return false;
++    }
++    return true;
++  }
++
++  const std::string name;
++  const std::vector<UbusMethod> methods;
++  std::vector<std::vector<blobmsg_policy>> typed;
++  std::vector<std::vector<blobmsg_policy>> untyped;
++  std::vector<ubus_method> ubusMethods;
++  ubus_object_type type{};
++  ubus_object object{};
++};
++
++struct CUbusConnection::Subscriber
++{
++  Subscriber(std::string objectPath, NotificationHandler notificationHandler)
++    : path(std::move(objectPath)),
++      handler(std::move(notificationHandler))
++  {
++    subscriber.cb = OnNotification;
++    subscriber.remove_cb = OnUnsubscribed;
++  }
++
++  Subscriber(const Subscriber&) = delete;
++  Subscriber& operator=(const Subscriber&) = delete;
++
++  const std::string path;
++  const NotificationHandler handler;
++  ubus_subscriber subscriber{};
++  // ubusd keeps every subscription it is asked for, the same one twice too
++  uint32_t target{0};
++};
++
++struct CUbusConnection::ObjectWatch
++{
++  ObjectWatch(std::string objectPath, ObjectWatcher objectWatcher)
++    : path(std::move(objectPath)),
++      watcher(std::move(objectWatcher))
++  {
++  }
++
++  void Found(uint32_t id, blob_attr* signature)
++  {
++    if (object == id)
++      return;
++
++    object = id;
++    watcher(signature);
++  }
++
++  void Lost()
++  {
++    if (!object)
++      return;
++
++    object = 0;
++    watcher(nullptr);
++  }
++
++  const std::string path;
++  const ObjectWatcher watcher;
++  uint32_t object{0};
++};
++
++struct CUbusConnection::Lookup
++{
++  CUbusConnection& connection;
++  const std::string& path;
++  uint32_t id{0};
++};
++
++struct CUbusConnection::Hook
++{
++  explicit Hook(ConnectionHook connectionHook) : hook(std::move(connectionHook)) {}
++
++  void Notify(bool state)
++  {
++    if (connected == state)
++      return;
++
++    connected = state;
++    hook(state);
++  }
++
++  const ConnectionHook hook;
++  bool connected{false};
++};
++
++struct CUbusConnection::Call
++{
++  ubus_request request{};
++  InvokeCallback callback;
++  std::unique_ptr<blob_attr, decltype(&free)> reply{nullptr, free};
++};
++
++std::atomic<CUbusConnection*> CUbusConnection::s_instance{nullptr};
++
++CUbusDeferredReply::CUbusDeferredReply(std::shared_ptr<CUbusTaskQueue> tasks,
++                                       CUbusConnection& connection,
++                                       unsigned int id)
++  : m_tasks(std::move(tasks)),
++    m_connection(connection),
++    m_id(id)
++{
++}
++
++CUbusDeferredReply::~CUbusDeferredReply()
++{
++  Complete(UBUS_STATUS_UNKNOWN_ERROR);
++}
++
++void CUbusDeferredReply::Complete(int status)
++{
++  if (m_completed.test_and_set())
++    return;
++
++  // tasks run only while the connection lives
++  m_tasks->Post([connection = &m_connection, id = m_id, status]
++                { connection->CompleteDeferred(id, status); });
++}
++
++CUbusRequest::CUbusRequest(CUbusConnection& connection, ubus_request_data* request)
++  : m_connection(connection),
++    m_request(request)
++{
++}
++
++void CUbusRequest::Reply(blob_attr* message)
++{
++  ubus_send_reply(&m_connection.m_bus->connection.ctx, m_request, message);
++}
++
++std::shared_ptr<CUbusDeferredReply> CUbusRequest::Defer()
++{
++  return m_connection.Defer(m_request);
++}
++
++CUbusConnection::CUbusConnection(std::string socketPath)
++  : CThread("ubus"),
++    m_socketPath(std::move(socketPath)),
++    m_tasks(std::make_shared<CUbusTaskQueue>()),
++    m_bus(std::make_unique<Bus>())
++{
++}
++
++CUbusConnection::~CUbusConnection()
++{
++  Stop();
++}
++
++bool CUbusConnection::Start()
++{
++  if (m_started)
++    return true;
++
++  if (m_tasks->WakeFd() < 0)
++  {
++    CLog::Log(LOGERROR, "CUbusConnection::{}: no eventfd", __FUNCTION__);
++    return false;
++  }
++
++  CUbusConnection* none = nullptr;
++  if (!s_instance.compare_exchange_strong(none, this))
++  {
++    CLog::Log(LOGERROR, "CUbusConnection::{}: the process has a ubus connection already",
++              __FUNCTION__);
++    return false;
++  }
++
++  m_started = true;
++  m_tasks->Open();
++  Create();
++  return true;
++}
++
++void CUbusConnection::Stop()
++{
++  if (!m_started)
++    return;
++
++  m_tasks->Post([] { uloop_end(); });
++  StopThread(true);
++  s_instance = nullptr;
++  m_started = false;
++}
++
++void CUbusConnection::Process()
++{
++  // Kodi reaps its own children
++  uloop_handle_sigchld = false;
++  if (uloop_init() < 0)
++  {
++    CLog::Log(LOGERROR, "CUbusConnection::{}: uloop_init failed: {}", __FUNCTION__,
++              strerror(errno));
++    m_tasks->Close([] {});
++    return;
++  }
++
++  m_bus->wake.cb = OnWake;
++  m_bus->wake.fd = m_tasks->WakeFd();
++  uloop_fd_add(&m_bus->wake, ULOOP_READ);
++
++  m_bus->connection.path = m_socketPath.empty() ? nullptr : m_socketPath.c_str();
++  m_bus->connection.cb = OnConnect;
++  ubus_auto_connect(&m_bus->connection);
++
++  uloop_run();
++
++  Finish();
++  m_tasks->Close([this] { Teardown(); });
++}
++
++void CUbusConnection::Finish()
++{
++  for (auto& [id, request] : std::exchange(m_bus->deferred, {}))
++    ubus_complete_deferred_request(&m_bus->connection.ctx, &request, UBUS_STATUS_UNKNOWN_ERROR);
++
++  if (m_connected)
++    Flush();
++
++  for (auto& [request, call] : std::exchange(m_calls, {}))
++  {
++    ubus_abort_request(&m_bus->connection.ctx, request);
++    call->callback(UBUS_STATUS_CONNECTION_FAILED, nullptr);
++  }
++
++  m_connected = false;
++  m_announced = false;
++  ForgetObjects();
++  NotifyHooks(false);
++}
++
++void CUbusConnection::Teardown()
++{
++  ubus_auto_shutdown(&m_bus->connection);
++  uloop_fd_delete(&m_bus->wake);
++  // no uloop_done(): it would reset SIGPIPE to its default under Kodi
++
++  for (const auto& [id, object] : m_objects)
++  {
++    object->object.id = 0;
++    object->type.id = 0;
++  }
++  for (const auto& [id, subscriber] : m_subscribers)
++  {
++    subscriber->subscriber.obj.id = 0;
++    subscriber->target = 0;
++  }
++  m_bus->events.obj.id = 0;
++  m_listening = false;
++}
++
++// ubusd drops what it has not read of a socket it finds closed, and it reads
++// in order, so its answer to one more request says the earlier ones arrived
++void CUbusConnection::Flush()
++{
++  uint32_t id = 0;
++  ubus_lookup_id(&m_bus->connection.ctx, nullptr, &id);
++}
++
++void CUbusConnection::OnWake(uloop_fd* fd, unsigned int events)
++{
++  uint64_t count;
++  while (read(fd->fd, &count, sizeof(count)) == sizeof(count))
++  {
++  }
++  s_instance.load()->m_tasks->Run();
++}
++
++void CUbusConnection::OnConnect(ubus_context* context)
++{
++  CUbusConnection* self = s_instance;
++  self->m_bus->libConnectionLost = context->connection_lost;
++  context->connection_lost = OnConnectionLost;
++  self->Connected();
++}
++
++void CUbusConnection::OnConnectionLost(ubus_context* context)
++{
++  CUbusConnection* self = s_instance;
++  self->m_bus->libConnectionLost(context);
++  // libubus reconnects from this timer and tells nobody
++  self->m_bus->libReconnect = self->m_bus->connection.timer.cb;
++  self->m_bus->connection.timer.cb = OnReconnectTimer;
++  self->m_listening = false;
++  for (const auto& [id, subscriber] : self->m_subscribers)
++    subscriber->target = 0;
++
++  if (!self->m_connected)
++    return;
++
++  CLog::Log(LOGWARNING, "CUbusConnection::{}: lost the connection to ubusd", __FUNCTION__);
++  self->m_connected = false;
++  self->m_announced = false;
++  self->m_bus->deferred.clear();
++  // not from inside the libubus call that noticed
++  self->m_tasks->Post(
++      [self]
++      {
++        // the objects found since belong to the next connection
++        if (!self->m_announced)
++          self->ForgetObjects();
++        self->NotifyHooks(self->m_announced);
++      });
++}
++
++void CUbusConnection::OnReconnectTimer(uloop_timeout* timer)
++{
++  CUbusConnection* self = s_instance;
++  self->m_bus->libReconnect(timer);
++  if (self->m_bus->connection.ctx.sock.registered)
++    self->Connected();
++}
++
++void CUbusConnection::Connected()
++{
++  CLog::Log(LOGINFO, "CUbusConnection::{}: connected to ubusd", __FUNCTION__);
++  m_connected = true;
++
++  for (const auto& [id, object] : m_objects)
++  {
++    if (!object->object.id)
++      AddObject(*object);
++  }
++  for (const auto& [id, subscriber] : m_subscribers)
++  {
++    if (!subscriber->subscriber.obj.id)
++      AddSubscriber(*subscriber);
++  }
++
++  Announce();
++  FindObjects();
++}
++
++// libubus hands out what arrived while it registered the objects again before
++// it returns from reconnecting, and what it held back of a connection after
++// that connection is lost
++void CUbusConnection::Receiving()
++{
++  const uloop_fd& sock = m_bus->connection.ctx.sock;
++  if (sock.fd < 0 || sock.eof)
++    return;
++
++  m_connected = true;
++  Announce();
++}
++
++void CUbusConnection::Announce()
++{
++  if (m_announced || !m_connected)
++    return;
++
++  m_announced = true;
++  // the loss before this connection may still wait in the task queue
++  ForgetObjects();
++  NotifyHooks(false);
++  NotifyHooks(true);
++}
++
++void CUbusConnection::AddObject(Object& object)
++{
++  const int status = ubus_add_object(&m_bus->connection.ctx, &object.object);
++  if (status)
++    CLog::Log(LOGERROR, "CUbusConnection::{}: cannot publish {}: {}", __FUNCTION__, object.name,
++              ubus_strerror(status));
++  else
++    CLog::Log(LOGINFO, "CUbusConnection::{}: published {}", __FUNCTION__, object.name);
++}
++
++void CUbusConnection::AddSubscriber(Subscriber& subscriber)
++{
++  const int status = ubus_register_subscriber(&m_bus->connection.ctx, &subscriber.subscriber);
++  if (status)
++    CLog::Log(LOGERROR, "CUbusConnection::{}: cannot subscribe to {}: {}", __FUNCTION__,
++              subscriber.path, ubus_strerror(status));
++}
++
++void CUbusConnection::Listen()
++{
++  if (m_listening)
++    return;
++
++  m_listening = true;
++  ubus_context* const context = &m_bus->connection.ctx;
++  // libubus registers again what ubusd accepted on the last connection only
++  if (m_bus->events.obj.id)
++    ubus_unregister_event_handler(context, &m_bus->events);
++
++  m_bus->events.cb = OnObjectEvent;
++  for (const char* event : {OBJECT_ADDED, OBJECT_REMOVED})
++  {
++    const int status = ubus_register_event_handler(context, &m_bus->events, event);
++    if (status)
++      CLog::Log(LOGWARNING, "CUbusConnection::{}: not told of {}: {}", __FUNCTION__, event,
++                ubus_strerror(status));
++  }
++}
++
++void CUbusConnection::FindObjects()
++{
++  std::set<std::string> paths;
++  for (const auto& [id, subscriber] : m_subscribers)
++    paths.insert(subscriber->path);
++  for (const auto& [id, watch] : m_watches)
++    paths.insert(watch->path);
++  if (paths.empty())
++    return;
++
++  Listen();
++  for (const std::string& path : paths)
++    ObjectAdded(path, 0);
++}
++
++void CUbusConnection::ObjectAdded(const std::string& path, uint32_t id)
++{
++  bool known = id != 0;
++  for (const auto& [registration, watch] : m_watches)
++  {
++    if (watch->path == path && watch->object != id)
++      known = false;
++  }
++  if (!known)
++  {
++    Lookup lookup{*this, path};
++    ubus_lookup(&m_bus->connection.ctx, path.c_str(), OnLookup, &lookup);
++    if (lookup.id)
++      id = lookup.id;
++  }
++  if (!id)
++    return;
++
++  for (const auto& [registration, subscriber] : std::map(m_subscribers))
++  {
++    if (!m_connected)
++      return;
++    if (!m_subscribers.count(registration) || subscriber->path != path ||
++        subscriber->target == id || !subscriber->subscriber.obj.id)
++      continue;
++
++    const int status = ubus_subscribe(&m_bus->connection.ctx, &subscriber->subscriber, id);
++    if (status)
++      CLog::Log(LOGWARNING, "CUbusConnection::{}: cannot subscribe to {}: {}", __FUNCTION__, path,
++                ubus_strerror(status));
++    else
++      subscriber->target = id;
++  }
++}
++
++void CUbusConnection::OnLookup(ubus_context* context, ubus_object_data* object, void* priv)
++{
++  Lookup* const lookup = static_cast<Lookup*>(priv);
++  if (!object->signature)
++    return;
++
++  lookup->id = object->id;
++  // a watcher may call into libubus, which receives into the buffer this is in
++  const std::unique_ptr<blob_attr, decltype(&free)> signature(blob_memdup(object->signature), free);
++  lookup->connection.ObjectFound(lookup->path, object->id, signature.get());
++}
++
++void CUbusConnection::ObjectFound(const std::string& path, uint32_t id, blob_attr* signature)
++{
++  for (const auto& [registration, watch] : std::map(m_watches))
++  {
++    if (watch->path != path || watch->object == id)
++      continue;
++
++    if (m_watches.count(registration))
++      watch->Lost();
++    if (m_watches.count(registration))
++      watch->Found(id, signature);
++  }
++}
++
++void CUbusConnection::ObjectRemoved(uint32_t id)
++{
++  for (const auto& [registration, watch] : std::map(m_watches))
++  {
++    if (m_watches.count(registration) && watch->object == id)
++      watch->Lost();
++  }
++}
++
++void CUbusConnection::ForgetObjects()
++{
++  for (const auto& [registration, watch] : std::map(m_watches))
++  {
++    if (m_watches.count(registration))
++      watch->Lost();
++  }
++}
++
++void CUbusConnection::Dispatch(std::function<void()> task, bool wait)
++{
++  if (IsCurrentThread())
++  {
++    task();
++    return;
++  }
++
++  const auto done = std::make_shared<CEvent>();
++  std::function<void()> queued = [task = std::move(task), gone = std::make_shared<TaskGone>(done)]
++  { task(); };
++  if (!m_tasks->PostOrRun(queued) || !wait)
++    return;
++
++  queued = nullptr;
++  done->Wait();
++}
++
++unsigned int CUbusConnection::Publish(std::string name, std::vector<UbusMethod> methods)
++{
++  const unsigned int id = m_nextId++;
++  auto object = std::make_shared<Object>(std::move(name), std::move(methods));
++  Dispatch(
++      [this, id, object = std::move(object)]
++      {
++        m_objects.emplace(id, object);
++        if (m_connected)
++          AddObject(*object);
++      },
++      false);
++  return id;
++}
++
++unsigned int CUbusConnection::Subscribe(std::string object, NotificationHandler handler)
++{
++  const unsigned int id = m_nextId++;
++  auto subscriber = std::make_shared<Subscriber>(std::move(object), std::move(handler));
++  Dispatch(
++      [this, id, subscriber = std::move(subscriber)]
++      {
++        m_subscribers.emplace(id, subscriber);
++        if (!m_connected)
++          return;
++
++        AddSubscriber(*subscriber);
++        Listen();
++        ObjectAdded(subscriber->path, 0);
++      },
++      false);
++  return id;
++}
++
++unsigned int CUbusConnection::Watch(std::string object, ObjectWatcher watcher)
++{
++  const unsigned int id = m_nextId++;
++  auto watch = std::make_shared<ObjectWatch>(std::move(object), std::move(watcher));
++  Dispatch(
++      [this, id, watch = std::move(watch)]
++      {
++        m_watches.emplace(id, watch);
++        if (!m_announced)
++          return;
++
++        Listen();
++        ObjectAdded(watch->path, 0);
++      },
++      false);
++  return id;
++}
++
++unsigned int CUbusConnection::AddConnectionHook(ConnectionHook hook)
++{
++  const unsigned int id = m_nextId++;
++  auto entry = std::make_shared<Hook>(std::move(hook));
++  Dispatch(
++      [this, id, entry = std::move(entry)]
++      {
++        m_hooks.emplace(id, entry);
++        if (m_announced)
++          entry->Notify(true);
++      },
++      false);
++  return id;
++}
++
++void CUbusConnection::Remove(unsigned int registration)
++{
++  Dispatch([this, registration] { DoRemove(registration); }, true);
++}
++
++void CUbusConnection::DoRemove(unsigned int registration)
++{
++  if (const auto object = m_objects.find(registration); object != m_objects.end())
++  {
++    if (object->second->object.id)
++      ubus_remove_object(&m_bus->connection.ctx, &object->second->object);
++    m_objects.erase(object);
++    return;
++  }
++
++  if (const auto entry = m_subscribers.find(registration); entry != m_subscribers.end())
++  {
++    ubus_subscriber& subscriber = entry->second->subscriber;
++    if (subscriber.obj.id)
++      ubus_remove_object(&m_bus->connection.ctx, &subscriber.obj);
++    m_subscribers.erase(entry);
++    return;
++  }
++
++  m_watches.erase(registration);
++  m_hooks.erase(registration);
++}
++
++void CUbusConnection::NotifyHooks(bool connected)
++{
++  for (const auto& [id, hook] : std::map(m_hooks))
++  {
++    if (m_hooks.count(id))
++      hook->Notify(connected);
++  }
++}
++
++bool CUbusConnection::Invoke(std::string object,
++                             std::string method,
++                             const blob_attr* arguments,
++                             InvokeCallback callback)
++{
++  std::shared_ptr<blob_attr> copy(arguments ? blob_memdup(arguments) : nullptr, free);
++  return m_tasks->Post([this, object = std::move(object), method = std::move(method),
++                        copy = std::move(copy), callback = std::move(callback)]() mutable
++                       { DoInvoke(object, method, copy.get(), std::move(callback)); });
++}
++
++void CUbusConnection::DoInvoke(const std::string& object,
++                               const std::string& method,
++                               blob_attr* arguments,
++                               InvokeCallback callback)
++{
++  if (!m_connected)
++  {
++    callback(UBUS_STATUS_CONNECTION_FAILED, nullptr);
++    return;
++  }
++
++  uint32_t id = 0;
++  int status = ubus_lookup_id(&m_bus->connection.ctx, object.c_str(), &id);
++  if (status)
++  {
++    callback(status, nullptr);
++    return;
++  }
++
++  auto call = std::make_unique<Call>();
++  status = ubus_invoke_async(&m_bus->connection.ctx, id, method.c_str(), arguments, &call->request);
++  if (status)
++  {
++    callback(status, nullptr);
++    return;
++  }
++
++  call->callback = std::move(callback);
++  call->request.data_cb = OnInvokeData;
++  call->request.complete_cb = OnInvokeComplete;
++  ubus_complete_request_async(&m_bus->connection.ctx, &call->request);
++  ubus_request* const request = &call->request;
++  m_calls.emplace(request, std::move(call));
++}
++
++void CUbusConnection::OnInvokeData(ubus_request* request, int type, blob_attr* message)
++{
++  CUbusConnection* self = s_instance;
++  if (const auto call = self->m_calls.find(request); call != self->m_calls.end())
++    call->second->reply.reset(blob_memdup(message));
++}
++
++void CUbusConnection::OnInvokeComplete(ubus_request* request, int status)
++{
++  CUbusConnection* self = s_instance;
++  auto node = self->m_calls.extract(request);
++  if (node.empty())
++    return;
++
++  // libubus ends the requests of a lost connection as timed out
++  if (status == UBUS_STATUS_TIMEOUT)
++    status = UBUS_STATUS_CONNECTION_FAILED;
++  node.mapped()->callback(status, node.mapped()->reply.get());
++}
++
++std::shared_ptr<CUbusDeferredReply> CUbusConnection::Defer(ubus_request_data* request)
++{
++  const unsigned int id = m_nextId++;
++  ubus_request_data deferred{};
++  ubus_defer_request(&m_bus->connection.ctx, request, &deferred);
++  if (m_connected)
++    m_bus->deferred.emplace(id, deferred);
++  return std::make_shared<CUbusDeferredReply>(m_tasks, *this, id);
++}
++
++void CUbusConnection::CompleteDeferred(unsigned int id, int status)
++{
++  auto node = m_bus->deferred.extract(id);
++  if (!node.empty())
++    ubus_complete_deferred_request(&m_bus->connection.ctx, &node.mapped(), status);
++}
++
++int CUbusConnection::OnMethod(ubus_context* context,
++                              ubus_object* object,
++                              ubus_request_data* request,
++                              const char* method,
++                              blob_attr* message)
++{
++  CUbusConnection* self = s_instance;
++  self->Receiving();
++  std::shared_ptr<Object> published;
++  for (const auto& [id, candidate] : self->m_objects)
++  {
++    if (&candidate->object == object)
++      published = candidate;
++  }
++  if (!published)
++    return UBUS_STATUS_NOT_FOUND;
++
++  for (size_t i = 0; i < published->methods.size(); ++i)
++  {
++    if (published->methods[i].name != method)
++      continue;
++
++    std::vector<blob_attr*> arguments;
++    if (!published->Parse(i, message, arguments))
++      return UBUS_STATUS_INVALID_ARGUMENT;
++
++    CUbusRequest call(*self, request);
++    return published->methods[i].handler(call, arguments.data());
++  }
++  return UBUS_STATUS_METHOD_NOT_FOUND;
++}
++
++int CUbusConnection::OnNotification(ubus_context* context,
++                                    ubus_object* object,
++                                    ubus_request_data* request,
++                                    const char* type,
++                                    blob_attr* message)
++{
++  CUbusConnection* self = s_instance;
++  self->Receiving();
++  std::shared_ptr<Subscriber> subscriber;
++  for (const auto& [id, candidate] : self->m_subscribers)
++  {
++    if (&candidate->subscriber.obj == object)
++      subscriber = candidate;
++  }
++  if (!subscriber)
++    return UBUS_STATUS_NOT_FOUND;
++
++  CUbusRequest notification(*self, request);
++  return subscriber->handler(notification, type, message);
++}
++
++void CUbusConnection::OnUnsubscribed(ubus_context* context,
++                                     ubus_subscriber* subscriber,
++                                     uint32_t id)
++{
++  CUbusConnection* self = s_instance;
++  for (const auto& [registration, candidate] : self->m_subscribers)
++  {
++    if (&candidate->subscriber == subscriber && candidate->target == id)
++      candidate->target = 0;
++  }
++}
++
++void CUbusConnection::OnObjectEvent(ubus_context* context,
++                                    ubus_event_handler* handler,
++                                    const char* type,
++                                    blob_attr* message)
++{
++  static const blobmsg_policy policy[] = {{"id", BLOBMSG_TYPE_INT32},
++                                          {"path", BLOBMSG_TYPE_STRING}};
++  CUbusConnection* self = s_instance;
++  self->Receiving();
++  if (!self->m_connected)
++    return;
++
++  blob_attr* fields[2];
++  blobmsg_parse(policy, 2, fields, blob_data(message), blob_len(message));
++  if (!fields[0] || !fields[1])
++    return;
++
++  const uint32_t id = blobmsg_get_u32(fields[0]);
++  if (strcmp(type, OBJECT_REMOVED) == 0)
++    self->ObjectRemoved(id);
++  else
++    self->ObjectAdded(blobmsg_get_string(fields[1]), id);
++}
++
++} // namespace UBUS
++} // namespace KODI
+--- /dev/null
++++ b/xbmc/platform/linux/UbusConnection.h
+@@ -0,0 +1,251 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "platform/Platform.h"
++#include "threads/Thread.h"
++
++#include <atomic>
++#include <cstdint>
++#include <functional>
++#include <map>
++#include <memory>
++#include <string>
++#include <vector>
++
++// not libubus.h: libubox's macros break fmt when they come before it
++struct blob_attr;
++struct ubus_context;
++struct ubus_event_handler;
++struct ubus_object;
++struct ubus_object_data;
++struct ubus_request;
++struct ubus_request_data;
++struct ubus_subscriber;
++struct uloop_fd;
++struct uloop_timeout;
++
++namespace KODI
++{
++namespace UBUS
++{
++
++class CUbusConnection;
++class CUbusTaskQueue;
++
++/*!
++ * \brief The answer still owed to a request whose handler returned without
++ * one. It dies with the connection it came in on: a disconnect hook means
++ * every reply deferred before it goes nowhere.
++ */
++class CUbusDeferredReply
++{
++public:
++  CUbusDeferredReply(std::shared_ptr<CUbusTaskQueue> tasks,
++                     CUbusConnection& connection,
++                     unsigned int id);
++  // answers UBUS_STATUS_UNKNOWN_ERROR unless completed
++  ~CUbusDeferredReply();
++
++  CUbusDeferredReply(const CUbusDeferredReply&) = delete;
++  CUbusDeferredReply& operator=(const CUbusDeferredReply&) = delete;
++
++  // any thread; the first call counts
++  void Complete(int status);
++
++private:
++  std::shared_ptr<CUbusTaskQueue> m_tasks;
++  CUbusConnection& m_connection;
++  const unsigned int m_id;
++  std::atomic_flag m_completed;
++};
++
++/*!
++ * \brief A method call or notification while its handler runs
++ */
++class CUbusRequest
++{
++public:
++  CUbusRequest(CUbusConnection& connection, ubus_request_data* request);
++
++  void Reply(blob_attr* message);
++
++  // the handler's return value is ignored once this is called
++  std::shared_ptr<CUbusDeferredReply> Defer();
++
++private:
++  CUbusConnection& m_connection;
++  ubus_request_data* m_request;
++};
++
++struct UbusArgument
++{
++  std::string name;
++  // a BLOBMSG_TYPE_*
++  int type;
++};
++
++struct UbusMethod
++{
++  std::string name;
++  std::vector<UbusArgument> arguments;
++  // arguments in the order declared, nullptr for one not given; an argument
++  // of another type is answered UBUS_STATUS_INVALID_ARGUMENT before this runs
++  std::function<int(CUbusRequest& request, blob_attr** arguments)> handler;
++};
++
++/*!
++ * \brief Kodi's connection to ubusd: one thread running libubox's uloop,
++ * which is global, so one instance per process. It connects when ubusd
++ * appears and again after ubusd restarts; objects and subscriptions are
++ * registered on every connection. Every callback runs on that thread and
++ * may call back into the connection.
++ */
++class CUbusConnection : public IPlatformService, private CThread
++{
++public:
++  // reply is nullptr without data and valid during the call only
++  using InvokeCallback = std::function<void(int status, blob_attr* reply)>;
++  using NotificationHandler =
++      std::function<int(CUbusRequest& request, const std::string& type, blob_attr* message)>;
++  using ConnectionHook = std::function<void(bool connected)>;
++  // the methods the ACL grants, as ubus_lookup() gives them, valid during the
++  // call only; nullptr once the object is gone
++  using ObjectWatcher = std::function<void(blob_attr* signature)>;
++
++  // an empty path is libubus's default socket
++  explicit CUbusConnection(std::string socketPath = {});
++  ~CUbusConnection() override;
++
++  bool Start();
++
++  /*!
++   * \brief Send what was asked for so far, wait until ubusd has read it,
++   * fail the calls still unanswered and end the thread
++   */
++  void Stop();
++
++  // Registrations, from any thread and before Start() as well. Remove()
++  // returns once the callbacks of the registration run no more, so not
++  // while holding a lock one of them takes.
++  unsigned int Publish(std::string name, std::vector<UbusMethod> methods);
++  // subscribed whenever an object of that name exists
++  unsigned int Subscribe(std::string object, NotificationHandler handler);
++  // true first, at once if connected, then alternating; true before any
++  // request or notification of that connection
++  unsigned int AddConnectionHook(ConnectionHook hook);
++  // The signature at once if the object exists, on every connection that
++  // finds it and whenever it is added; nullptr when it is removed or the
++  // connection is lost. The two alternate, the signature first, all between
++  // a hook's true and false. A watcher registered when the object is found
++  // has its signature before a Subscribe() handler has a notification from
++  // it, and the nullptr after the last one. An object none of whose methods
++  // the ACL grants is not found. The ACL has to let ubus.object.add and
++  // ubus.object.remove be listened for: without the first the object is
++  // looked for only here and on connecting, without the second a removal is
++  // told only once the object is added again or the connection is lost.
++  unsigned int Watch(std::string object, ObjectWatcher watcher);
++  void Remove(unsigned int registration);
++
++  /*!
++   * \brief Call a method, from any thread; arguments are copied. False when
++   * the thread does not run, else the callback is called exactly once:
++   * UBUS_STATUS_CONNECTION_FAILED without a connection, when it is lost
++   * before the answer or on Stop().
++   */
++  bool Invoke(std::string object,
++              std::string method,
++              const blob_attr* arguments,
++              InvokeCallback callback);
++
++protected:
++  void Process() override;
++
++private:
++  friend class CUbusDeferredReply;
++  friend class CUbusRequest;
++
++  struct Bus;
++  struct Object;
++  struct Subscriber;
++  struct ObjectWatch;
++  struct Lookup;
++  struct Hook;
++  struct Call;
++
++  static void OnWake(uloop_fd* fd, unsigned int events);
++  static void OnConnect(ubus_context* context);
++  static void OnConnectionLost(ubus_context* context);
++  static void OnReconnectTimer(uloop_timeout* timer);
++  static int OnMethod(ubus_context* context,
++                      ubus_object* object,
++                      ubus_request_data* request,
++                      const char* method,
++                      blob_attr* message);
++  static int OnNotification(ubus_context* context,
++                            ubus_object* object,
++                            ubus_request_data* request,
++                            const char* type,
++                            blob_attr* message);
++  static void OnUnsubscribed(ubus_context* context, ubus_subscriber* subscriber, uint32_t id);
++  static void OnObjectEvent(ubus_context* context,
++                            ubus_event_handler* handler,
++                            const char* type,
++                            blob_attr* message);
++  static void OnLookup(ubus_context* context, ubus_object_data* object, void* priv);
++  static void OnInvokeData(ubus_request* request, int type, blob_attr* message);
++  static void OnInvokeComplete(ubus_request* request, int status);
++
++  void Dispatch(std::function<void()> task, bool wait);
++  void Connected();
++  void Receiving();
++  void Announce();
++  void AddObject(Object& object);
++  void AddSubscriber(Subscriber& subscriber);
++  void Listen();
++  void FindObjects();
++  void ObjectAdded(const std::string& path, uint32_t id);
++  void ObjectFound(const std::string& path, uint32_t id, blob_attr* signature);
++  void ObjectRemoved(uint32_t id);
++  void ForgetObjects();
++  void DoRemove(unsigned int registration);
++  void NotifyHooks(bool connected);
++  void DoInvoke(const std::string& object,
++                const std::string& method,
++                blob_attr* arguments,
++                InvokeCallback callback);
++  std::shared_ptr<CUbusDeferredReply> Defer(ubus_request_data* request);
++  void CompleteDeferred(unsigned int id, int status);
++  void Flush();
++  void Finish();
++  void Teardown();
++
++  static std::atomic<CUbusConnection*> s_instance;
++
++  const std::string m_socketPath;
++  const std::shared_ptr<CUbusTaskQueue> m_tasks;
++  std::atomic<unsigned int> m_nextId{1};
++  // Start() and Stop() are the owner's
++  bool m_started{false};
++
++  // the rest belongs to the ubus thread, or to whoever holds the task
++  // queue's lock while no such thread takes tasks
++  const std::unique_ptr<Bus> m_bus;
++  bool m_connected{false};
++  bool m_announced{false};
++  bool m_listening{false};
++  std::map<unsigned int, std::shared_ptr<Object>> m_objects;
++  std::map<unsigned int, std::shared_ptr<Subscriber>> m_subscribers;
++  std::map<unsigned int, std::shared_ptr<ObjectWatch>> m_watches;
++  std::map<unsigned int, std::shared_ptr<Hook>> m_hooks;
++  std::map<ubus_request*, std::unique_ptr<Call>> m_calls;
++};
++
++} // namespace UBUS
++} // namespace KODI

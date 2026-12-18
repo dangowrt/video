@@ -1,0 +1,229 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Daniel Golle <daniel@makrotopia.org>
+Date: Mon, 9 Nov 2026 14:09:47 +0000
+Subject: [PATCH] WebPlayer: let the red button of an HbbTV web app hide it or
+ not
+
+On a television the red button hides an HbbTV application to show the
+broadcast behind it. Kodi has no broadcast behind a web app, so apps
+such as ORF ON and ARD Mediathek leave an empty screen on red; whether
+red hides them is chosen by a query parameter of their start URL.
+
+The manifest element <redbutton on="..." off="..."/> names the query
+parameter for red hiding the app and for red staying inside it. An app
+that has it gets the setting "Red button hides the app to show the TV
+picture", off by default, and RunAddon appends the parameter of the
+chosen state to the start URL. A URL handed to RunAddon is opened as
+given.
+
+Signed-off-by: Daniel Golle <daniel@makrotopia.org>
+---
+ addons/kodi.webapp/webapp.xsd                 |  6 +++++
+ .../resources/strings.po                      | 26 ++++++++++++++++++-
+ system/settings/webapp.xml                    |  9 +++++++
+ xbmc/addons/WebApp.cpp                        | 20 ++++++++++++++
+ xbmc/addons/WebApp.h                          |  5 ++++
+ xbmc/cores/WebPlayer/WebApp.h                 | 25 ++++++++++++++++++
+ xbmc/cores/WebPlayer/WebPlayerDefs.h          |  6 +++++
+ xbmc/interfaces/builtins/AddonBuiltins.cpp    |  5 ++++
+ 8 files changed, 101 insertions(+), 1 deletion(-)
+
+--- a/addons/kodi.webapp/webapp.xsd
++++ b/addons/kodi.webapp/webapp.xsd
+@@ -47,6 +47,12 @@
+             <xs:attribute name="height" type="xs:nonNegativeInteger" use="required"/>
+           </xs:complexType>
+         </xs:element>
++        <xs:element name="redbutton">
++          <xs:complexType>
++            <xs:attribute name="on" type="xs:string"/>
++            <xs:attribute name="off" type="xs:string"/>
++          </xs:complexType>
++        </xs:element>
+       </xs:choice>
+       <xs:attribute name="point" type="simpleIdentifier" use="required"/>
+       <xs:attribute name="starturl" type="xs:anyURI"/>
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -26042,7 +26042,31 @@ msgctxt "#40264"
+ msgid "Let the app play video that only a software decoder can decode. Off offers the app only the codecs the hardware decodes, so that an app choosing among several picks one of those; on most devices software decoding cannot keep up with high definition video. Video that a DRM module such as Widevine decodes itself is not affected."
+ msgstr ""
+ 
+-#empty strings from id 40265 to 40273
++#. Label of the category of the HbbTV settings Kodi gives a web app that names a red button
++#: system/settings/webapp.xml
++msgctxt "#40265"
++msgid "HbbTV"
++msgstr ""
++
++#. Help text of the category of the HbbTV settings Kodi gives a web app that names a red button
++#: system/settings/webapp.xml
++msgctxt "#40266"
++msgid "How the app behaves as a broadcaster's HbbTV application."
++msgstr ""
++
++#. Label of the setting that lets the red button hide an HbbTV web app
++#: system/settings/webapp.xml
++msgctxt "#40267"
++msgid "Red button hides the app to show the TV picture"
++msgstr ""
++
++#. Help text of the setting that lets the red button hide an HbbTV web app
++#: system/settings/webapp.xml
++msgctxt "#40268"
++msgid "On a television, the red button hides an HbbTV application so that the broadcast behind it shows. Kodi shows no broadcast behind a web app, so with this off the red button stays inside the app."
++msgstr ""
++
++#empty strings from id 40269 to 40273
+ 
+ #. Notification text when the web client could not be started
+ #: xbmc/cores/WebPlayer/WebClientManager.cpp
+--- a/system/settings/webapp.xml
++++ b/system/settings/webapp.xml
+@@ -22,5 +22,14 @@
+         </setting>
+       </group>
+     </category>
++    <category id="hbbtv" label="40265" help="40266">
++      <group id="1">
++        <setting id="redbuttonhides" type="boolean" label="40267" help="40268">
++          <level>1</level>
++          <default>false</default>
++          <control type="toggle" />
++        </setting>
++      </group>
++    </category>
+   </section>
+ </settings>
+--- a/xbmc/addons/WebApp.cpp
++++ b/xbmc/addons/WebApp.cpp
+@@ -10,6 +10,8 @@
+ 
+ #include "addons/addoninfo/AddonInfo.h"
+ #include "addons/addoninfo/AddonType.h"
++#include "cores/WebPlayer/WebApp.h"
++#include "cores/WebPlayer/WebPlayerDefs.h"
+ #include "filesystem/File.h"
+ #include "utils/XBMCTinyXML.h"
+ #include "utils/XMLUtils.h"
+@@ -57,6 +59,22 @@ CWebApp::CWebApp(const AddonInfoPtr& add
+ {
+ }
+ 
++// the red button settings are for apps whose manifest names its query parameters
++void CWebApp::DropUnusedKodiCategories(TiXmlElement& section) const
++{
++  const CAddonType* type = Type(AddonType::WEBAPP);
++  if (type && KODI::WEB::WebAppHasRedButton(*type))
++    return;
++
++  for (TiXmlElement* category = section.FirstChildElement("category"); category;)
++  {
++    TiXmlElement* next = category->NextSiblingElement("category");
++    if (XMLUtils::GetAttribute(category, "id") == KODI::WEB::RED_BUTTON_CATEGORY)
++      section.RemoveChild(category);
++    category = next;
++  }
++}
++
+ bool CWebApp::LoadSettingsDefinition(const std::string& path, CXBMCTinyXML& doc, AddonInstanceId id)
+ {
+   if (id != ADDON_SETTINGS_ID)
+@@ -76,6 +94,7 @@ bool CWebApp::LoadSettingsDefinition(con
+     doc.Clear();
+     doc.InsertEndChild(*kodiDoc.RootElement());
+     SectionOf(doc)->SetAttribute("id", ID());
++    DropUnusedKodiCategories(*SectionOf(doc));
+     return true;
+   }
+ 
+@@ -103,5 +122,6 @@ bool CWebApp::LoadSettingsDefinition(con
+   for (const TiXmlElement* category = kodiSection->FirstChildElement("category"); category;
+        category = category->NextSiblingElement("category"))
+     section->InsertEndChild(*category);
++  DropUnusedKodiCategories(*section);
+   return true;
+ }
+--- a/xbmc/addons/WebApp.h
++++ b/xbmc/addons/WebApp.h
+@@ -12,6 +12,8 @@
+ 
+ #include <string>
+ 
++class TiXmlElement;
++
+ namespace ADDON
+ {
+ 
+@@ -25,6 +27,9 @@ protected:
+   bool LoadSettingsDefinition(const std::string& path,
+                               CXBMCTinyXML& doc,
+                               AddonInstanceId id) override;
++
++private:
++  void DropUnusedKodiCategories(TiXmlElement& section) const;
+ };
+ 
+ } // namespace ADDON
+--- a/xbmc/cores/WebPlayer/WebApp.h
++++ b/xbmc/cores/WebPlayer/WebApp.h
+@@ -48,5 +48,30 @@ inline std::string WebAppElement(const A
+   return {};
+ }
+ 
++//! \brief Whether a web app's manifest names the query parameters of its red button
++inline bool WebAppHasRedButton(const ADDON::CAddonType& type)
++{
++  return !type.GetValue("redbutton@on").empty() || !type.GetValue("redbutton@off").empty();
++}
++
++//! \brief \p url with the query parameter a web app's manifest names for whether the red
++//! button hides the app
++inline std::string WebAppRedButtonUrl(const ADDON::CAddonType& type,
++                                      const std::string& url,
++                                      bool hides)
++{
++  const std::string parameter = type.GetValue(hides ? "redbutton@on" : "redbutton@off").asString();
++  if (parameter.empty())
++    return url;
++
++  const size_t fragment = url.find('#');
++  std::string withParameter = url.substr(0, fragment);
++  withParameter += withParameter.find('?') == std::string::npos ? '?' : '&';
++  withParameter += parameter;
++  if (fragment != std::string::npos)
++    withParameter += url.substr(fragment);
++  return withParameter;
++}
++
+ } // namespace WEB
+ } // namespace KODI
+--- a/xbmc/cores/WebPlayer/WebPlayerDefs.h
++++ b/xbmc/cores/WebPlayer/WebPlayerDefs.h
+@@ -38,6 +38,12 @@ constexpr const char* DEFAULT_PROFILE =
+ //! \brief The add-on that installs the Widevine CDM for a web app importing it
+ constexpr const char* INPUTSTREAMHELPER = "script.module.inputstreamhelper";
+ 
++//! \brief The category of the settings Kodi gives only a web app that names a red button
++constexpr const char* RED_BUTTON_CATEGORY = "hbbtv";
++
++//! \brief The setting whether the red button hides the app, as on a television
++constexpr const char* SETTING_RED_BUTTON_HIDES = "redbuttonhides";
++
+ //! \brief \p url as the log shows it: without credentials, query, fragment and inline data
+ inline std::string UrlForLog(const std::string& url)
+ {
+--- a/xbmc/interfaces/builtins/AddonBuiltins.cpp
++++ b/xbmc/interfaces/builtins/AddonBuiltins.cpp
+@@ -224,6 +224,11 @@ static int RunAddon(const std::vector<st
+               : KODI::WEB::WebAppElement(*type, "starturl", webapp->GetSetting("starturl"));
+       if (url.empty())
+         url = type->GetValue("@starturl").asString();
++      // a URL given to RunAddon is opened as given
++      bool redButtonHides = false;
++      if (params.size() < 2 &&
++          webapp->GetSettingBool(KODI::WEB::SETTING_RED_BUTTON_HIDES, redButtonHides))
++        url = KODI::WEB::WebAppRedButtonUrl(*type, url, redButtonHides);
+       CFileItem item(url, false);
+       item.SetLabel(webapp->Name());
+       item.SetProperty(KODI::WEB::PROPERTY_PROFILE, addonid);

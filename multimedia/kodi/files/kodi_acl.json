@@ -1,0 +1,9 @@
+{
+	"user": "kodi",
+	"access": {
+		"system": { "methods": [ "board", "reboot", "poweroff", "suspend" ] }
+	},
+	"publish": [ "kodi" ],
+	"subscribe": [ "system" ],
+	"listen": [ "ubus.object.add", "ubus.object.remove" ]
+}

@@ -1,0 +1,145 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Daniel Golle <daniel@makrotopia.org>
+Date: Sat, 12 Dec 2026 21:43:35 +0000
+Subject: [PATCH] [VideoRenderers] Lay out a picture larger than its buffers
+
+A renderer takes the size and the aspect ratio of the picture from the
+buffers it is configured with. A player whose picture is larger than
+the buffers it hands over, the buffers showing a part of that picture,
+has no way to have the view mode, zoom, pixel ratio and calibration
+applied to the picture as a whole.
+
+SetPictureGeometry() gives the renderer the picture's size. While it
+is set, the aspect ratio, the source rectangle and the height Original
+size zooms to are the picture's, so the destination rectangle is the
+picture's and the player places its buffers inside it. The render
+manager keeps the size and passes it to every renderer it creates, as
+the renderer changes with the format of the buffers.
+
+Signed-off-by: Daniel Golle <daniel@makrotopia.org>
+---
+ .../VideoRenderers/BaseRenderer.cpp           | 20 ++++++++++++++++---
+ .../VideoPlayer/VideoRenderers/BaseRenderer.h | 11 ++++++++++
+ .../VideoRenderers/RenderManager.cpp          | 10 ++++++++++
+ .../VideoRenderers/RenderManager.h            |  5 +++++
+ 4 files changed, 43 insertions(+), 3 deletions(-)
+
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/BaseRenderer.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/BaseRenderer.cpp
+@@ -42,9 +42,22 @@ CBaseRenderer::~CBaseRenderer() = defaul
+ 
+ float CBaseRenderer::GetAspectRatio() const
+ {
++  if (HasPictureGeometry())
++    return static_cast<float>(m_pictureWidth) / static_cast<float>(m_pictureHeight);
++
+   return m_sourceFrameRatio;
+ }
+ 
++void CBaseRenderer::SetPictureGeometry(unsigned int width, unsigned int height)
++{
++  if (width == m_pictureWidth && height == m_pictureHeight)
++    return;
++
++  m_pictureWidth = width;
++  m_pictureHeight = height;
++  SetViewMode(m_videoSettings.m_ViewMode);
++}
++
+ void CBaseRenderer::GetVideoRect(CRect& source, CRect& dest, CRect& view) const
+ {
+   source = m_sourceRect;
+@@ -314,8 +327,8 @@ void CBaseRenderer::ManageRenderArea()
+ 
+   m_sourceRect.x1 = 0.0f;
+   m_sourceRect.y1 = 0.0f;
+-  m_sourceRect.x2 = (float)m_sourceWidth;
+-  m_sourceRect.y2 = (float)m_sourceHeight;
++  m_sourceRect.x2 = static_cast<float>(HasPictureGeometry() ? m_pictureWidth : m_sourceWidth);
++  m_sourceRect.y2 = static_cast<float>(HasPictureGeometry() ? m_pictureHeight : m_sourceHeight);
+ 
+   unsigned int stereo_mode  = CONF_FLAGS_STEREO_MODE_MASK(m_iFlags);
+   auto stereo_view = CServiceBroker::GetWinSystem()->GetGfxContext().GetStereoView();
+@@ -484,7 +497,8 @@ void CBaseRenderer::SetViewMode(int view
+       newHeight = screenHeight;
+     }
+     // now work out the zoom amount so that no zoom is done
+-    CDisplaySettings::GetInstance().SetZoomAmount(m_sourceHeight / newHeight);
++    CDisplaySettings::GetInstance().SetZoomAmount(
++        static_cast<float>(HasPictureGeometry() ? m_pictureHeight : m_sourceHeight) / newHeight);
+   }
+   else if (m_videoSettings.m_ViewMode == ViewModeCustom)
+   {
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/BaseRenderer.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/BaseRenderer.h
+@@ -101,6 +101,13 @@ public:
+   void SetFps(float fps) { m_fps = fps; }
+   void SetViewMode(int viewMode);
+ 
++  /*!
++   * \brief Lay out a picture of this size, which the buffers show a part of; 0x0 for a picture
++   * the buffers hold as a whole. Only for a renderer that does not sample through the source
++   * rectangle.
++   */
++  void SetPictureGeometry(unsigned int width, unsigned int height);
++
+   /*! \brief Get video rectangle and view window
+   \param source is original size of the video
+   \param dest is the target rendering area honoring aspect ratio of source
+@@ -165,5 +172,9 @@ protected:
+   CVideoSettings m_videoSettings;
+ 
+ private:
++  bool HasPictureGeometry() const { return m_pictureWidth > 0 && m_pictureHeight > 0; }
++
+   bool m_alwaysClip = false;
++  unsigned int m_pictureWidth{0};
++  unsigned int m_pictureHeight{0};
+ };
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.cpp
+@@ -86,6 +86,15 @@ void CRenderManager::SetVideoSettings(co
+   }
+ }
+ 
++void CRenderManager::SetPictureGeometry(unsigned int width, unsigned int height)
++{
++  std::unique_lock lock(m_statelock);
++  m_pictureWidth = width;
++  m_pictureHeight = height;
++  if (m_pRenderer)
++    m_pRenderer->SetPictureGeometry(width, height);
++}
++
+ bool CRenderManager::Configure(const VideoPicture& picture, float fps, unsigned int orientation, int buffers)
+ {
+ 
+@@ -193,6 +202,7 @@ bool CRenderManager::Configure()
+   }
+ 
+   m_pRenderer->SetVideoSettings(m_playerPort->GetVideoSettings());
++  m_pRenderer->SetPictureGeometry(m_pictureWidth, m_pictureHeight);
+   bool result = m_pRenderer->Configure(*m_pConfigPicture, m_fps, m_orientation);
+   if (result)
+   {
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/RenderManager.h
+@@ -147,6 +147,9 @@ public:
+ 
+   void SetVideoSettings(const CVideoSettings& settings);
+ 
++  //! \brief CBaseRenderer::SetPictureGeometry() for this and every later renderer; any thread
++  void SetPictureGeometry(unsigned int width, unsigned int height);
++
+ protected:
+ 
+   void PresentSingle(bool clear, DWORD flags, DWORD alpha);
+@@ -232,6 +235,8 @@ protected:
+   std::unique_ptr<VideoPicture> m_pConfigPicture;
+ 
+   VideoPicture m_picture{};
++  unsigned int m_pictureWidth{0};
++  unsigned int m_pictureHeight{0};
+ 
+   float m_fps = 0.0;
+   unsigned int m_orientation = 0;

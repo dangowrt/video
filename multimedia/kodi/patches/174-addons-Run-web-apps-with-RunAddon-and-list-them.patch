@@ -1,0 +1,239 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Daniel Golle <daniel@makrotopia.org>
+Date: Tue, 3 Nov 2026 17:07:13 +0000
+Subject: [PATCH] [addons] Run web apps with RunAddon and list them
+
+RunAddon opens a web app with the web player under the add-on's name,
+in the profile the add-on id names, and wakes the display first, as
+PlayMedia does. A web app may let the user choose among several start
+URLs, and a second parameter of RunAddon names the URL to open. RunAddon
+on the web app already playing returns to its page as it was. Web apps
+are listed as an add-on source, addons://sources/webapp/, whose items
+run their add-on, and the add-on information dialog runs a web app as
+it runs a script.
+
+Where web apps cannot be played, in a build without the web host, under
+windowing that cannot show web frames or with web.enabled off, RunAddon
+leaves what is playing as it is and says so in a notification, as
+opening the web player would stop it first. WebAppsSupported() tells
+RunAddon and System.SupportsWebApps alike.
+
+Signed-off-by: Daniel Golle <daniel@makrotopia.org>
+---
+ addons/kodi.webapp/webapp.xsd                 | 10 ++++
+ .../resources/strings.po                      |  6 +++
+ xbmc/addons/gui/GUIDialogAddonInfo.cpp        |  2 +-
+ xbmc/filesystem/AddonsDirectory.cpp           | 16 +++++-
+ xbmc/interfaces/builtins/AddonBuiltins.cpp    | 53 +++++++++++++++++++
+ xbmc/utils/ExecString.cpp                     |  2 +
+ xbmc/windows/GUIMediaWindow.cpp               |  9 ++++
+ 7 files changed, 95 insertions(+), 3 deletions(-)
+
+--- a/addons/kodi.webapp/webapp.xsd
++++ b/addons/kodi.webapp/webapp.xsd
+@@ -4,6 +4,15 @@
+   <xs:element name="extension">
+     <xs:complexType>
+       <xs:choice minOccurs="0" maxOccurs="unbounded">
++        <xs:element name="starturl">
++          <xs:complexType>
++            <xs:simpleContent>
++              <xs:extension base="xs:anyURI">
++                <xs:attribute name="id" type="xs:string"/>
++              </xs:extension>
++            </xs:simpleContent>
++          </xs:complexType>
++        </xs:element>
+         <xs:element name="useragent">
+           <xs:complexType>
+             <xs:simpleContent>
+@@ -23,6 +32,7 @@
+         </xs:element>
+       </xs:choice>
+       <xs:attribute name="point" type="simpleIdentifier" use="required"/>
++      <xs:attribute name="starturl" type="xs:anyURI"/>
+     </xs:complexType>
+   </xs:element>
+   <xs:simpleType name="simpleIdentifier">
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -25921,6 +25921,12 @@ msgctxt "#40243"
+ msgid "Web apps"
+ msgstr ""
+ 
++#. Notification when a web app is run while Kodi cannot show web apps
++#: xbmc/interfaces/builtins/AddonBuiltins.cpp
++msgctxt "#40244"
++msgid "Web apps are not available."
++msgstr ""
++
+ 
+ #. Web OSD button going back in the page's history
+ #: addons/skin.estuary/xml/DialogWebOSD.xml
+--- a/xbmc/addons/gui/GUIDialogAddonInfo.cpp
++++ b/xbmc/addons/gui/GUIDialogAddonInfo.cpp
+@@ -537,7 +537,7 @@ bool CGUIDialogAddonInfo::CanRun() const
+ {
+   if (m_localAddon)
+   {
+-    if (m_localAddon->Type() == AddonType::SCRIPT)
++    if (m_localAddon->Type() == AddonType::SCRIPT || m_localAddon->Type() == AddonType::WEBAPP)
+       return true;
+ 
+     if (GAME::CGameUtils::IsStandaloneGame(m_localAddon))
+--- a/xbmc/filesystem/AddonsDirectory.cpp
++++ b/xbmc/filesystem/AddonsDirectory.cpp
+@@ -787,6 +787,8 @@ bool CAddonsDirectory::GetDirectory(cons
+       return Browse(CURL("addons://all/xbmc.addon." + type), items);
+     else if (type == "game")
+       return Browse(CURL("addons://all/category.gameaddons"), items);
++    else if (type == "webapp")
++      return Browse(CURL("addons://all/kodi.webapp"), items);
+     return false;
+   }
+   else
+@@ -914,6 +916,12 @@ CFileItemPtr CAddonsDirectory::FileItemF
+ 
+ bool CAddonsDirectory::GetScriptsAndPlugins(const std::string &content, VECADDONS &addons)
+ {
++  if (content == "webapp")
++  {
++    CServiceBroker::GetAddonMgr().GetAddons(addons, AddonType::WEBAPP);
++    return true;
++  }
++
+   CPluginSource::Content type = CPluginSource::Translate(content);
+   if (type == CPluginSource::Content::UNKNOWN)
+     return false;
+@@ -981,13 +989,17 @@ bool CAddonsDirectory::GetScriptsAndPlug
+       // Kodi fails to launch games with empty path from home screen
+       path = "game://" + addon->ID();
+     }
++    else if (addon->HasType(AddonType::WEBAPP))
++    {
++      path = "webapp://" + addon->ID();
++    }
+ 
+     items.Add(FileItemFromAddon(addon, path, bIsFolder));
+   }
+ 
+   items.SetContent("addons");
+-  items.SetLabel(
+-      CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(24001)); // Add-ons
++  items.SetLabel(CServiceBroker::GetResourcesComponent().GetLocalizeStrings().Get(
++      content == "webapp" ? 40243 : 24001));
+ 
+   return true;
+ }
+--- a/xbmc/interfaces/builtins/AddonBuiltins.cpp
++++ b/xbmc/interfaces/builtins/AddonBuiltins.cpp
+@@ -22,6 +22,12 @@
+ #include "addons/gui/GUIDialogAddonSettings.h"
+ #include "addons/gui/GUIWindowAddonBrowser.h"
+ #include "application/Application.h"
++#include "application/ApplicationComponents.h"
++#include "application/ApplicationPlayer.h"
++#include "application/ApplicationPowerHandling.h"
++#include "cores/WebPlayer/WebApp.h"
++#include "cores/WebPlayer/WebPlayerDefs.h"
++#include "dialogs/GUIDialogKaiToast.h"
+ #include "filesystem/PluginDirectory.h"
+ #include "games/tags/GameInfoTag.h"
+ #include "guilib/GUIComponent.h"
+@@ -29,6 +35,8 @@
+ #include "interfaces/generic/ScriptInvocationManager.h"
+ #include "messaging/helpers/DialogHelper.h"
+ #include "playlists/PlayListTypes.h"
++#include "resources/LocalizeStrings.h"
++#include "resources/ResourcesComponent.h"
+ #include "utils/StringUtils.h"
+ #include "utils/URIUtils.h"
+ #include "utils/log.h"
+@@ -180,6 +188,51 @@ static int RunAddon(const std::vector<st
+       // quotes.
+       RunScript(params);
+     }
++    else if (CServiceBroker::GetAddonMgr().GetAddon(addonid, addon, AddonType::WEBAPP,
++                                                    OnlyEnabled::CHOICE_YES))
++    {
++      if (!KODI::WEB::WebAppsSupported())
++      {
++        CLog::Log(LOGERROR, "RunAddon cannot open {}: web apps are not available", addonid);
++        const auto& strings = CServiceBroker::GetResourcesComponent().GetLocalizeStrings();
++        CGUIDialogKaiToast::QueueNotification(
++            CGUIDialogKaiToast::Error, StringUtils::Format(strings.Get(13329), addon->Name()),
++            strings.Get(40244));
++        return false;
++      }
++
++      const auto webapp = std::dynamic_pointer_cast<CAddon>(addon);
++      CServiceBroker::GetAddonMgr().UpdateLastUsed(addonid);
++      const auto appPlayer = CServiceBroker::GetAppComponents().GetComponent<CApplicationPlayer>();
++      const auto appPower =
++          CServiceBroker::GetAppComponents().GetComponent<CApplicationPowerHandling>();
++      appPower->ResetScreenSaver();
++      appPower->WakeUpScreenSaverAndDPMS();
++      // a web app already shown comes back as it was, playing or not
++      if (params.size() < 2 && appPlayer->IsWebPlaying() &&
++          g_application.CurrentFileItem().GetProperty(KODI::WEB::PROPERTY_PROFILE).asString() ==
++              addonid)
++      {
++        CServiceBroker::GetGUI()->GetWindowManager().SwitchToFullScreen();
++        return 0;
++      }
++
++      const CAddonType* type = webapp->Type(AddonType::WEBAPP);
++      std::string url =
++          params.size() >= 2
++              ? params[1]
++              : KODI::WEB::WebAppElement(*type, "starturl", webapp->GetSetting("starturl"));
++      if (url.empty())
++        url = type->GetValue("@starturl").asString();
++      CFileItem item(url, false);
++      item.SetLabel(webapp->Name());
++      item.SetProperty(KODI::WEB::PROPERTY_PROFILE, addonid);
++      if (!g_application.PlayMedia(item, KODI::WEB::PLAYER_NAME, PLAYLIST::Id::TYPE_NONE))
++      {
++        CLog::Log(LOGERROR, "RunAddon could not open {}", addonid);
++        return false;
++      }
++    }
+     else if (CServiceBroker::GetAddonMgr().GetAddon(addonid, addon, AddonType::GAMEDLL,
+                                                     OnlyEnabled::CHOICE_YES))
+     {
+--- a/xbmc/utils/ExecString.cpp
++++ b/xbmc/utils/ExecString.cpp
+@@ -124,6 +124,8 @@ bool CExecString::Parse(const CFileItem&
+     else
+       Build("RunAddon", {StringUtils::Paramify(url.GetFileName())});
+   }
++  else if (item.GetURL().IsProtocol("webapp"))
++    Build("RunAddon", {StringUtils::Paramify(item.GetURL().GetHostName())});
+   else if (item.IsAndroidApp() && item.GetPath().size() > 26) // androidapp://sources/apps/<foo>
+     Build("StartAndroidActivity", {StringUtils::Paramify(item.GetPath().substr(26))});
+   else // assume a media file
+--- a/xbmc/windows/GUIMediaWindow.cpp
++++ b/xbmc/windows/GUIMediaWindow.cpp
+@@ -59,6 +59,7 @@
+ #include "settings/Settings.h"
+ #include "settings/SettingsComponent.h"
+ #include "storage/MediaManager.h"
++#include "utils/ExecString.h"
+ #include "utils/FileUtils.h"
+ #include "utils/LabelFormatter.h"
+ #include "utils/SortUtils.h"
+@@ -1079,6 +1080,14 @@ bool CGUIMediaWindow::OnClick(int iItem,
+     }
+   }
+ 
++  if (pItem->GetURL().IsProtocol("webapp"))
++  {
++    const CExecString exec(*pItem, "");
++    CServiceBroker::GetAppMessenger()->PostMsg(TMSG_EXECUTE_BUILT_IN, -1, -1, nullptr,
++                                               exec.GetExecString());
++    return true;
++  }
++
+   if (pItem->IsFolder())
+   {
+     if (pItem->IsShareOrDrive())

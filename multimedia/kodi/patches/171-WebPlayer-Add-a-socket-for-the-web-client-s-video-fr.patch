@@ -1,0 +1,1432 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Daniel Golle <daniel@makrotopia.org>
+Date: Tue, 3 Nov 2026 17:07:13 +0000
+Subject: [PATCH] [WebPlayer] Add a socket for the web client's video frames
+
+CWebVideoServer serves a second socket, defined for both ends in
+kodi-web-video.h, on which the browser's video sinks hand each decoded
+DMA-BUF frame to Kodi as a DRM PRIME video buffer; a frame returns to
+its sink once Kodi has released it. A sink that connects learns the
+formats Kodi shows, how many frames Kodi holds and the DMA-BUF heap the
+display scans out from. It reports where on the page its picture shows
+and when its video ends. One sink at a time holds the display plane, the
+first to say hello; another is offered no format and its video is shown
+by other means. Kodi can decline the frames for as long as the server
+lives.
+
+Signed-off-by: Daniel Golle <daniel@makrotopia.org>
+---
+ xbmc/cores/WebPlayer/IWebHost.h               |  42 ++
+ xbmc/cores/WebPlayer/WebPlayerDefs.h          |   5 +
+ xbmc/cores/WebPlayer/wayland/CMakeLists.txt   |   7 +-
+ .../WebPlayer/wayland/WebVideoServer.cpp      | 559 ++++++++++++++++++
+ xbmc/cores/WebPlayer/wayland/WebVideoServer.h | 190 ++++++
+ xbmc/cores/WebPlayer/wayland/kodi-web-video.h | 162 +++++
+ .../WebPlayer/wayland/test/CMakeLists.txt     |   3 +-
+ .../wayland/test/TestWebVideoServer.cpp       | 370 ++++++++++++
+ 8 files changed, 1335 insertions(+), 3 deletions(-)
+ create mode 100644 xbmc/cores/WebPlayer/wayland/WebVideoServer.cpp
+ create mode 100644 xbmc/cores/WebPlayer/wayland/WebVideoServer.h
+ create mode 100644 xbmc/cores/WebPlayer/wayland/kodi-web-video.h
+ create mode 100644 xbmc/cores/WebPlayer/wayland/test/TestWebVideoServer.cpp
+
+--- a/xbmc/cores/WebPlayer/IWebHost.h
++++ b/xbmc/cores/WebPlayer/IWebHost.h
+@@ -10,11 +10,17 @@
+ 
+ #include "input/keyboard/XBMC_keyboard.h"
+ #include "input/mouse/MouseTypes.h"
++#include "utils/Geometry.h"
+ 
+ #include <cstdint>
+ #include <memory>
+ #include <string>
+ 
++extern "C"
++{
++#include <libavutil/pixfmt.h>
++}
++
+ class CVideoBuffer;
+ 
+ namespace KODI
+@@ -123,6 +129,42 @@ public:
+   virtual void OnTextFieldActivated(const std::string& profile, const std::string& text) = 0;
+ };
+ 
++struct WebVideoFormat
++{
++  uint32_t parN{1};
++  uint32_t parD{1};
++  AVColorSpace colorSpace{AVCOL_SPC_UNSPECIFIED};
++  bool fullRange{false};
++  AVColorPrimaries primaries{AVCOL_PRI_UNSPECIFIED};
++  AVColorTransferCharacteristic transfer{AVCOL_TRC_UNSPECIFIED};
++};
++
++/*!
++ * \brief Receives the frames of the web client's video
++ */
++class IWebVideoObserver
++{
++public:
++  virtual ~IWebVideoObserver() = default;
++
++  /*!
++   * \brief A frame is due; the observer takes over one reference to it
++   */
++  virtual void OnWebVideoFrame(CVideoBuffer* frame, const WebVideoFormat& format) = 0;
++
++  /*!
++   * \brief The video has ended, as the sink of its last frame said so or
++   * closed, and shows nothing until its next frame
++   */
++  virtual void OnWebVideoClear() = 0;
++
++  /*!
++   * \brief Where on the view the video shows, in the view's pixels; an empty
++   * rectangle leaves the placement to the renderer
++   */
++  virtual void OnWebVideoRect(const CRect& rect) = 0;
++};
++
+ /*!
+  * \brief A web engine and what carries its views to Kodi. Views are named by
+  * their profile. The methods may be called on any thread; the engine and
+--- a/xbmc/cores/WebPlayer/WebPlayerDefs.h
++++ b/xbmc/cores/WebPlayer/WebPlayerDefs.h
+@@ -21,6 +21,11 @@ namespace WEB
+ //! \brief Name under which the web player is registered with the player factory
+ constexpr const char* PLAYER_NAME = "WebPlayer";
+ 
++//! \brief The web video frames Kodi keeps while it waits for the next one: the frame on the
++//! video plane, the frame it replaced until the plane has moved on, and a late frame the render
++//! manager skipped
++constexpr unsigned int VIDEO_FRAMES_HELD = 3;
++
+ //! \brief Item property naming the web profile a page opens in; a web add-on's id or "default"
+ constexpr const char* PROPERTY_PROFILE = "web.profile";
+ 
+--- a/xbmc/cores/WebPlayer/wayland/CMakeLists.txt
++++ b/xbmc/cores/WebPlayer/wayland/CMakeLists.txt
+@@ -1,12 +1,15 @@
+ if(TARGET ${APP_NAME_LC}::WaylandServer)
+   set(SOURCES WebAudioServer.cpp
+               WebHostWayland.cpp
+-              WebVideoBuffer.cpp)
++              WebVideoBuffer.cpp
++              WebVideoServer.cpp)
+ 
+   set(HEADERS WebAudioServer.h
+               WebHostWayland.h
+               WebVideoBuffer.h
+-              kodi-web-audio.h)
++              WebVideoServer.h
++              kodi-web-audio.h
++              kodi-web-video.h)
+ 
+   include_directories(${CMAKE_BINARY_DIR}/${CORE_BUILD_DIR}/platform/linux/waylandhost)
+ 
+--- /dev/null
++++ b/xbmc/cores/WebPlayer/wayland/WebVideoServer.cpp
+@@ -0,0 +1,559 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "WebVideoServer.h"
++
++#include "cores/WebPlayer/WebPlayerDefs.h"
++#include "kodi-web-video.h"
++#include "utils/log.h"
++
++#include <algorithm>
++#include <cerrno>
++#include <cstring>
++#include <mutex>
++
++#include <poll.h>
++#include <sys/eventfd.h>
++#include <sys/socket.h>
++#include <sys/stat.h>
++#include <sys/un.h>
++#include <unistd.h>
++
++using namespace KODI::WEB;
++
++namespace
++{
++
++// what Process() waits on, the connections last
++enum PollSlot : size_t
++{
++  POLL_STOP,
++  POLL_LISTEN,
++  POLL_DECLINE,
++  POLL_CONNECTIONS,
++};
++
++void Signal(int fd)
++{
++  if (eventfd_write(fd, 1) < 0)
++    CLog::Log(LOGERROR, "CWebVideoServer::{}: cannot signal: {}", __FUNCTION__, strerror(errno));
++}
++
++void CloseAll(const std::vector<int>& fds)
++{
++  for (int fd : fds)
++    close(fd);
++}
++
++bool FrameIsValid(const kodi_web_video_frame& frame, size_t fdCount)
++{
++  if (frame.object_count != fdCount || frame.object_count == 0 || frame.plane_count == 0 ||
++      frame.plane_count > KODI_WEB_VIDEO_MAX_PLANES)
++    return false;
++
++  return std::all_of(frame.object, frame.object + frame.plane_count,
++                     [&frame](uint32_t object) { return object < frame.object_count; });
++}
++
++AVColorSpace ColorSpaceOf(uint32_t matrix)
++{
++  switch (matrix)
++  {
++    case KODI_WEB_VIDEO_MATRIX_BT601:
++      return AVCOL_SPC_SMPTE170M;
++    case KODI_WEB_VIDEO_MATRIX_BT709:
++      return AVCOL_SPC_BT709;
++    case KODI_WEB_VIDEO_MATRIX_BT2020:
++      return AVCOL_SPC_BT2020_NCL;
++    default:
++      return AVCOL_SPC_UNSPECIFIED;
++  }
++}
++
++AVColorPrimaries PrimariesOf(uint32_t matrix)
++{
++  switch (matrix)
++  {
++    case KODI_WEB_VIDEO_MATRIX_BT601:
++      return AVCOL_PRI_SMPTE170M;
++    case KODI_WEB_VIDEO_MATRIX_BT709:
++      return AVCOL_PRI_BT709;
++    case KODI_WEB_VIDEO_MATRIX_BT2020:
++      return AVCOL_PRI_BT2020;
++    default:
++      return AVCOL_PRI_UNSPECIFIED;
++  }
++}
++
++AVColorTransferCharacteristic TransferOf(uint32_t transfer)
++{
++  switch (transfer)
++  {
++    case KODI_WEB_VIDEO_TRANSFER_SDR:
++      return AVCOL_TRC_BT709;
++    case KODI_WEB_VIDEO_TRANSFER_PQ:
++      return AVCOL_TRC_SMPTE2084;
++    case KODI_WEB_VIDEO_TRANSFER_HLG:
++      return AVCOL_TRC_ARIB_STD_B67;
++    default:
++      return AVCOL_TRC_UNSPECIFIED;
++  }
++}
++
++WebVideoFormat FormatOf(const CWebVideoFrame& frame)
++{
++  WebVideoFormat format;
++  format.parN = frame.GetParN();
++  format.parD = frame.GetParD();
++  format.colorSpace = ColorSpaceOf(frame.GetMatrix());
++  format.fullRange = frame.GetRange() == KODI_WEB_VIDEO_RANGE_FULL;
++  format.primaries = PrimariesOf(frame.GetMatrix());
++  format.transfer = TransferOf(frame.GetTransfer());
++  return format;
++}
++
++} // namespace
++
++CWebVideoConnection::CWebVideoConnection(int fd) : m_fd(fd)
++{
++}
++
++CWebVideoConnection::~CWebVideoConnection()
++{
++  close(m_fd);
++}
++
++void CWebVideoConnection::Release(uint32_t id)
++{
++  const kodi_web_video_release release{KODI_WEB_VIDEO_RELEASE, id};
++  // a sink that is gone no longer waits for its frames
++  send(m_fd, &release, sizeof(release), MSG_NOSIGNAL | MSG_DONTWAIT);
++}
++
++void CWebVideoConnection::Decline()
++{
++  const kodi_web_video_decline decline{KODI_WEB_VIDEO_DECLINE};
++  // a sink this does not reach gets every frame it still sends released
++  send(m_fd, &decline, sizeof(decline), MSG_NOSIGNAL | MSG_DONTWAIT);
++}
++
++CWebVideoFrame::CWebVideoFrame(int id) : CVideoBufferDRMPRIME(id)
++{
++}
++
++CWebVideoFrame::~CWebVideoFrame()
++{
++  Clear();
++}
++
++void CWebVideoFrame::Set(std::shared_ptr<CWebVideoConnection> connection,
++                         const kodi_web_video_frame& frame,
++                         const std::vector<int>& fds)
++{
++  Clear();
++  m_connection = std::move(connection);
++  m_frameId = frame.id;
++  m_width = frame.width;
++  m_height = frame.height;
++  m_parN = frame.par_n ? frame.par_n : 1;
++  m_parD = frame.par_d ? frame.par_d : 1;
++  m_matrix = frame.matrix;
++  m_range = frame.range;
++  m_transfer = frame.transfer;
++
++  m_descriptor = {};
++  m_descriptor.nb_objects = static_cast<int>(fds.size());
++  for (size_t i = 0; i < fds.size(); ++i)
++  {
++    m_descriptor.objects[i].fd = fds[i];
++    m_descriptor.objects[i].size = static_cast<size_t>(lseek(fds[i], 0, SEEK_END));
++    m_descriptor.objects[i].format_modifier = frame.modifier;
++  }
++
++  AVDRMLayerDescriptor& layer = m_descriptor.layers[0];
++  m_descriptor.nb_layers = 1;
++  layer.format = frame.fourcc;
++  layer.nb_planes = static_cast<int>(frame.plane_count);
++  for (uint32_t i = 0; i < frame.plane_count; ++i)
++  {
++    layer.planes[i].object_index = static_cast<int>(frame.object[i]);
++    layer.planes[i].offset = frame.offset[i];
++    layer.planes[i].pitch = frame.stride[i];
++  }
++}
++
++void CWebVideoFrame::Clear()
++{
++  for (int i = 0; i < m_descriptor.nb_objects; ++i)
++    close(m_descriptor.objects[i].fd);
++  m_descriptor = {};
++
++  if (m_connection)
++    m_connection->Release(m_frameId);
++  m_connection.reset();
++}
++
++AVDRMFrameDescriptor* CWebVideoFrame::GetDescriptor() const
++{
++  return const_cast<AVDRMFrameDescriptor*>(&m_descriptor);
++}
++
++CWebVideoFramePool::~CWebVideoFramePool()
++{
++  for (CWebVideoFrame* frame : m_all)
++    delete frame;
++}
++
++CVideoBuffer* CWebVideoFramePool::Get()
++{
++  std::unique_lock lock(m_critSection);
++
++  CWebVideoFrame* frame;
++  if (!m_free.empty())
++  {
++    frame = m_all[m_free.front()];
++    m_free.pop_front();
++  }
++  else
++  {
++    frame = new CWebVideoFrame(static_cast<int>(m_all.size()));
++    m_all.push_back(frame);
++  }
++
++  frame->Acquire(GetPtr());
++  return frame;
++}
++
++void CWebVideoFramePool::Return(int id)
++{
++  std::unique_lock lock(m_critSection);
++  m_all[id]->Clear();
++  m_free.push_back(id);
++}
++
++CWebVideoServer::CWebVideoServer()
++  : CThread("webvideoserver"),
++    m_pool(std::make_shared<CWebVideoFramePool>())
++{
++}
++
++CWebVideoServer::~CWebVideoServer()
++{
++  Stop();
++}
++
++bool CWebVideoServer::Start(const std::string& path,
++                            std::vector<std::pair<uint32_t, uint64_t>> formats,
++                            std::function<std::string()> dmaHeap)
++{
++  sockaddr_un addr{};
++  if (path.size() >= sizeof(addr.sun_path) || formats.empty())
++  {
++    CLog::Log(LOGERROR, "CWebVideoServer::{}: cannot serve {} for {} formats", __FUNCTION__, path,
++              formats.size());
++    return false;
++  }
++  addr.sun_family = AF_UNIX;
++  memcpy(addr.sun_path, path.c_str(), path.size());
++
++  m_listenFd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
++  m_stopFd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
++  m_declineFd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
++  unlink(path.c_str());
++  if (m_listenFd < 0 || m_stopFd < 0 || m_declineFd < 0 ||
++      bind(m_listenFd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0 ||
++      chmod(path.c_str(), S_IRUSR | S_IWUSR) < 0 || listen(m_listenFd, SOMAXCONN) < 0)
++  {
++    CLog::Log(LOGERROR, "CWebVideoServer::{}: cannot serve {}: {}", __FUNCTION__, path,
++              strerror(errno));
++    for (int* fd : {&m_listenFd, &m_stopFd, &m_declineFd})
++    {
++      if (*fd >= 0)
++        close(*fd);
++      *fd = -1;
++    }
++    return false;
++  }
++
++  if (formats.size() > KODI_WEB_VIDEO_MAX_FORMATS)
++  {
++    CLog::Log(LOGWARNING, "CWebVideoServer::{}: offering the first {} of {} formats", __FUNCTION__,
++              KODI_WEB_VIDEO_MAX_FORMATS, formats.size());
++    formats.resize(KODI_WEB_VIDEO_MAX_FORMATS);
++  }
++  m_formats = std::move(formats);
++  m_dmaHeap = std::move(dmaHeap);
++  m_path = path;
++  Create();
++  CLog::Log(LOGINFO, "CWebVideoServer::{}: web video at {}, {} formats", __FUNCTION__, path,
++            m_formats.size());
++  return true;
++}
++
++void CWebVideoServer::Stop()
++{
++  if (m_listenFd < 0)
++    return;
++
++  m_bStop = true;
++  Signal(m_stopFd);
++  StopThread(true);
++  m_connections.clear();
++  m_shownBy.reset();
++  m_holder.reset();
++
++  close(m_listenFd);
++  close(m_stopFd);
++  close(m_declineFd);
++  m_listenFd = -1;
++  m_stopFd = -1;
++  m_declineFd = -1;
++  unlink(m_path.c_str());
++}
++
++void CWebVideoServer::Decline()
++{
++  if (m_declineFd < 0 || m_declined.exchange(true))
++    return;
++
++  CLog::Log(LOGINFO, "CWebVideoServer::{}: no more web video on the display planes", __FUNCTION__);
++  Signal(m_declineFd);
++}
++
++void CWebVideoServer::OnDeclined()
++{
++  eventfd_t declines;
++  eventfd_read(m_declineFd, &declines);
++
++  for (const auto& connection : m_connections)
++    connection->Decline();
++  Clear();
++}
++
++void CWebVideoServer::SetObserver(IWebVideoObserver* observer)
++{
++  std::unique_lock lock(m_observerLock);
++  m_observer = observer;
++}
++
++void CWebVideoServer::Process()
++{
++  while (!m_bStop)
++  {
++    std::vector<pollfd> fds{
++        {m_stopFd, POLLIN, 0}, {m_listenFd, POLLIN, 0}, {m_declineFd, POLLIN, 0}};
++    for (const auto& connection : m_connections)
++      fds.push_back({connection->GetFd(), POLLIN, 0});
++
++    if (poll(fds.data(), fds.size(), -1) < 0)
++    {
++      if (errno == EINTR)
++        continue;
++      CLog::Log(LOGERROR, "CWebVideoServer::{}: poll failed: {}", __FUNCTION__, strerror(errno));
++      return;
++    }
++
++    if (fds[POLL_STOP].revents)
++      return;
++
++    if (fds[POLL_DECLINE].revents)
++      OnDeclined();
++
++    std::vector<std::shared_ptr<CWebVideoConnection>> gone;
++    for (size_t i = POLL_CONNECTIONS; i < fds.size(); ++i)
++    {
++      if (fds[i].revents && !Receive(m_connections[i - POLL_CONNECTIONS]))
++        gone.push_back(m_connections[i - POLL_CONNECTIONS]);
++    }
++    if (!gone.empty())
++    {
++      std::erase_if(m_connections, [&gone](const auto& connection)
++                    { return std::ranges::find(gone, connection) != gone.end(); });
++      if (std::ranges::find(gone, m_shownBy) != gone.end())
++        Clear();
++      if (std::ranges::find(gone, m_holder) != gone.end())
++        m_holder.reset();
++    }
++
++    if (fds[POLL_LISTEN].revents)
++      Accept();
++  }
++}
++
++void CWebVideoServer::Accept()
++{
++  const int fd = accept4(m_listenFd, nullptr, nullptr, SOCK_CLOEXEC);
++  if (fd < 0)
++  {
++    CLog::Log(LOGERROR, "CWebVideoServer::{}: accept failed: {}", __FUNCTION__, strerror(errno));
++    return;
++  }
++  m_connections.push_back(std::make_shared<CWebVideoConnection>(fd));
++}
++
++bool CWebVideoServer::Hello(const std::shared_ptr<CWebVideoConnection>& connection)
++{
++  if (!m_holder && !connection->IsRefused())
++    m_holder = connection;
++  if (connection != m_holder)
++    connection->Refuse();
++
++  kodi_web_video_hello_reply reply{};
++  reply.type = KODI_WEB_VIDEO_HELLO_REPLY;
++  reply.version = KODI_WEB_VIDEO_VERSION;
++  const bool declined = m_declined || connection != m_holder;
++  reply.format_count = declined ? 0 : static_cast<uint32_t>(m_formats.size());
++  reply.held_frames = VIDEO_FRAMES_HELD;
++  for (size_t i = 0; i < reply.format_count; ++i)
++  {
++    reply.formats[i].fourcc = m_formats[i].first;
++    reply.formats[i].modifier = m_formats[i].second;
++  }
++  const std::string heap = m_dmaHeap && !declined ? m_dmaHeap() : std::string();
++  heap.copy(reply.dma_heap, sizeof(reply.dma_heap) - 1);
++
++  CLog::Log(LOGINFO, "CWebVideoServer::{}: {} formats, {} frames held, dma-heap \"{}\"",
++            __FUNCTION__, reply.format_count, reply.held_frames, heap);
++  return send(connection->GetFd(), &reply, sizeof(reply), MSG_NOSIGNAL) == sizeof(reply);
++}
++
++bool CWebVideoServer::Receive(const std::shared_ptr<CWebVideoConnection>& connection)
++{
++  alignas(kodi_web_video_frame) uint8_t message[sizeof(kodi_web_video_frame)];
++  alignas(cmsghdr) char control[CMSG_SPACE(sizeof(int) * KODI_WEB_VIDEO_MAX_PLANES)];
++  iovec iov{message, sizeof(message)};
++  msghdr msg{};
++  msg.msg_iov = &iov;
++  msg.msg_iovlen = 1;
++  msg.msg_control = control;
++  msg.msg_controllen = sizeof(control);
++
++  const ssize_t len = recvmsg(connection->GetFd(), &msg, MSG_CMSG_CLOEXEC);
++  if (len <= 0)
++    return false;
++
++  std::vector<int> fds;
++  for (cmsghdr* cmsg = CMSG_FIRSTHDR(&msg); cmsg; cmsg = CMSG_NXTHDR(&msg, cmsg))
++  {
++    if (cmsg->cmsg_level != SOL_SOCKET || cmsg->cmsg_type != SCM_RIGHTS)
++      continue;
++    const size_t count = (cmsg->cmsg_len - CMSG_LEN(0)) / sizeof(int);
++    const int* received = reinterpret_cast<const int*>(CMSG_DATA(cmsg));
++    fds.insert(fds.end(), received, received + count);
++  }
++
++  uint32_t type;
++  if (static_cast<size_t>(len) < sizeof(type) || (msg.msg_flags & MSG_CTRUNC))
++  {
++    CloseAll(fds);
++    return false;
++  }
++  memcpy(&type, message, sizeof(type));
++
++  switch (type)
++  {
++    case KODI_WEB_VIDEO_HELLO:
++    {
++      kodi_web_video_hello hello;
++      CloseAll(fds);
++      if (static_cast<size_t>(len) != sizeof(hello))
++        return false;
++      memcpy(&hello, message, sizeof(hello));
++      return hello.version == KODI_WEB_VIDEO_VERSION && Hello(connection);
++    }
++    case KODI_WEB_VIDEO_FRAME:
++    {
++      kodi_web_video_frame frame;
++      if (static_cast<size_t>(len) != sizeof(frame))
++      {
++        CloseAll(fds);
++        return false;
++      }
++      memcpy(&frame, message, sizeof(frame));
++      Deliver(connection, frame, fds);
++      return true;
++    }
++    case KODI_WEB_VIDEO_CLEAR:
++      CloseAll(fds);
++      if (connection == m_shownBy)
++        Clear();
++      return true;
++    case KODI_WEB_VIDEO_RECT:
++    {
++      kodi_web_video_rect rect;
++      CloseAll(fds);
++      if (static_cast<size_t>(len) != sizeof(rect))
++        return false;
++      memcpy(&rect, message, sizeof(rect));
++      if (rect.width < 0 || rect.height < 0)
++        return false;
++      if (connection != m_holder)
++        return true;
++      connection->SetRect(CRect(static_cast<float>(rect.x), static_cast<float>(rect.y),
++                                static_cast<float>(rect.x + rect.width),
++                                static_cast<float>(rect.y + rect.height)));
++      if (connection == m_shownBy)
++        Place(connection->GetRect());
++      return true;
++    }
++    default:
++      CloseAll(fds);
++      return false;
++  }
++}
++
++void CWebVideoServer::Deliver(const std::shared_ptr<CWebVideoConnection>& connection,
++                              const kodi_web_video_frame& frame,
++                              const std::vector<int>& fds)
++{
++  if (!FrameIsValid(frame, fds.size()))
++  {
++    CLog::Log(LOGERROR, "CWebVideoServer::{}: frame {} with {} planes in {} of {} objects",
++              __FUNCTION__, frame.id, frame.plane_count, fds.size(), frame.object_count);
++    CloseAll(fds);
++    connection->Release(frame.id);
++    return;
++  }
++
++  if (m_declined || connection != m_holder)
++  {
++    CloseAll(fds);
++    connection->Release(frame.id);
++    return;
++  }
++
++  auto* buffer = static_cast<CWebVideoFrame*>(m_pool->Get());
++  buffer->Set(connection, frame, fds);
++  if (m_shownBy != connection)
++  {
++    m_shownBy = connection;
++    Place(connection->GetRect());
++  }
++
++  std::unique_lock lock(m_observerLock);
++  if (m_observer)
++    m_observer->OnWebVideoFrame(buffer, FormatOf(*buffer));
++  else
++    buffer->Release();
++}
++
++void CWebVideoServer::Clear()
++{
++  m_shownBy.reset();
++
++  std::unique_lock lock(m_observerLock);
++  if (m_observer)
++    m_observer->OnWebVideoClear();
++}
++
++void CWebVideoServer::Place(const CRect& rect)
++{
++  std::unique_lock lock(m_observerLock);
++  if (m_observer)
++    m_observer->OnWebVideoRect(rect);
++}
+--- /dev/null
++++ b/xbmc/cores/WebPlayer/wayland/WebVideoServer.h
+@@ -0,0 +1,190 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "cores/VideoPlayer/Buffers/VideoBufferDRMPRIME.h"
++#include "cores/WebPlayer/IWebHost.h"
++#include "threads/CriticalSection.h"
++#include "threads/Thread.h"
++#include "utils/Geometry.h"
++
++#include <atomic>
++#include <cstdint>
++#include <deque>
++#include <functional>
++#include <memory>
++#include <string>
++#include <utility>
++#include <vector>
++
++struct kodi_web_video_frame;
++
++namespace KODI
++{
++namespace WEB
++{
++
++/*!
++ * \brief The connection of one of the web client's video sinks
++ */
++class CWebVideoConnection
++{
++public:
++  explicit CWebVideoConnection(int fd);
++  ~CWebVideoConnection();
++
++  int GetFd() const { return m_fd; }
++
++  /*!
++   * \brief Tell the sink Kodi no longer shows its frame; any thread
++   */
++  void Release(uint32_t id);
++
++  /*!
++   * \brief Tell the sink Kodi shows none of its frames any more
++   */
++  void Decline();
++
++  /*!
++   * \brief Where on the view the sink's video shows; empty until it tells
++   */
++  const CRect& GetRect() const { return m_rect; }
++  void SetRect(const CRect& rect) { m_rect = rect; }
++
++  /*!
++   * \brief Whether the sink was offered no format as another sink held the
++   * display plane; such a sink never holds it
++   */
++  bool IsRefused() const { return m_refused; }
++  void Refuse() { m_refused = true; }
++
++private:
++  int m_fd;
++  CRect m_rect;
++  bool m_refused{false};
++};
++
++/*!
++ * \brief A frame a video sink handed over; Kodi scans it out from the sink's
++ * memory, and the sink gets it back once the frame returns to its pool
++ */
++class CWebVideoFrame : public CVideoBufferDRMPRIME
++{
++public:
++  explicit CWebVideoFrame(int id);
++  ~CWebVideoFrame() override;
++
++  void Set(std::shared_ptr<CWebVideoConnection> connection,
++           const kodi_web_video_frame& frame,
++           const std::vector<int>& fds);
++  void Clear();
++
++  uint32_t GetWidth() const override { return m_width; }
++  uint32_t GetHeight() const override { return m_height; }
++  AVDRMFrameDescriptor* GetDescriptor() const override;
++
++  uint32_t GetParN() const { return m_parN; }
++  uint32_t GetParD() const { return m_parD; }
++  uint32_t GetMatrix() const { return m_matrix; }
++  uint32_t GetRange() const { return m_range; }
++  uint32_t GetTransfer() const { return m_transfer; }
++
++private:
++  std::shared_ptr<CWebVideoConnection> m_connection;
++  uint32_t m_frameId{0};
++  uint32_t m_width{0};
++  uint32_t m_height{0};
++  uint32_t m_parN{1};
++  uint32_t m_parD{1};
++  uint32_t m_matrix{0};
++  uint32_t m_range{0};
++  uint32_t m_transfer{0};
++  AVDRMFrameDescriptor m_descriptor{};
++};
++
++class CWebVideoFramePool : public IVideoBufferPool
++{
++public:
++  ~CWebVideoFramePool() override;
++
++  // implementation of IVideoBufferPool
++  CVideoBuffer* Get() override;
++  void Return(int id) override;
++
++private:
++  CCriticalSection m_critSection;
++  std::vector<CWebVideoFrame*> m_all;
++  std::deque<int> m_free;
++};
++
++/*!
++ * \brief Serves the socket the web client's video sinks connect to, so the
++ * video of web pages is shown on a display plane underneath the page. The
++ * first sink to say hello holds the plane until its connection closes; a sink
++ * that says hello meanwhile is offered no format and none of its frames is
++ * shown
++ */
++class CWebVideoServer : private CThread
++{
++public:
++  CWebVideoServer();
++  ~CWebVideoServer() override;
++
++  /*!
++   * \brief Serve the sinks at path; dmaHeap names, when a sink connects, the node in
++   * /dev/dma_heap whose buffers the display shows, or none
++   */
++  bool Start(const std::string& path,
++             std::vector<std::pair<uint32_t, uint64_t>> formats,
++             std::function<std::string()> dmaHeap);
++  void Stop();
++  const std::string& GetPath() const { return m_path; }
++
++  /*!
++   * \brief Send the frames to the observer, none with nullptr; any thread
++   */
++  void SetObserver(IWebVideoObserver* observer);
++
++  /*!
++   * \brief Show no frame of any sink from now on: the sinks are told, the
++   * observer's video is cleared and a sink that connects later is offered no
++   * format; any thread
++   */
++  void Decline();
++  bool HasDeclined() const { return m_declined; }
++
++private:
++  void Process() override;
++  void OnDeclined();
++  void Accept();
++  bool Receive(const std::shared_ptr<CWebVideoConnection>& connection);
++  bool Hello(const std::shared_ptr<CWebVideoConnection>& connection);
++  void Deliver(const std::shared_ptr<CWebVideoConnection>& connection,
++               const kodi_web_video_frame& frame,
++               const std::vector<int>& fds);
++  void Clear();
++  void Place(const CRect& rect);
++
++  std::string m_path;
++  int m_listenFd{-1};
++  int m_stopFd{-1};
++  int m_declineFd{-1};
++  std::atomic<bool> m_declined{false};
++  std::vector<std::pair<uint32_t, uint64_t>> m_formats;
++  std::function<std::string()> m_dmaHeap;
++  std::shared_ptr<CWebVideoFramePool> m_pool;
++  std::vector<std::shared_ptr<CWebVideoConnection>> m_connections;
++  std::shared_ptr<CWebVideoConnection> m_shownBy;
++  std::shared_ptr<CWebVideoConnection> m_holder;
++  CCriticalSection m_observerLock;
++  IWebVideoObserver* m_observer{nullptr};
++};
++
++} // namespace WEB
++} // namespace KODI
+--- /dev/null
++++ b/xbmc/cores/WebPlayer/wayland/kodi-web-video.h
+@@ -0,0 +1,162 @@
++/* SPDX-License-Identifier: MIT */
++/*
++ * kodi-web-video: the decoded frames of a web page's video, shown by Kodi on
++ * a display plane underneath the page.
++ *
++ * The web engine's video sink connects to the AF_UNIX SOCK_SEQPACKET socket
++ * Kodi names in KODI_WEB_VIDEO_SOCKET, one connection per sink. Every message
++ * starts with a uint32_t type; all fields are in host byte order, both ends
++ * run on the same host.
++ *
++ *  sink -> Kodi  HELLO          version
++ *  Kodi -> sink  HELLO_REPLY    version, the DRM formats and modifiers Kodi
++ *                               can show, none once it has declined and none
++ *                               while another sink holds the display plane,
++ *                               the frames Kodi keeps while it waits for the
++ *                               next one, and the DMA-BUF heap whose buffers
++ *                               Kodi can show, none for a sink that is
++ *                               offered no format
++ *  sink -> Kodi  FRAME          id, size, DRM format and modifier, plane
++ *                               layout, colorimetry; carries one descriptor
++ *                               (SCM_RIGHTS) per DMA-BUF object
++ *  Kodi -> sink  RELEASE        id of a frame Kodi no longer shows
++ *  sink -> Kodi  CLEAR          sent when the video ends: the sink shows nothing
++ *                               until its next FRAME
++ *  sink -> Kodi  RECT           where on the view the picture is shown, in the
++ *                               view's pixels, the page's object-fit already
++ *                               applied: Kodi scales the picture to exactly
++ *                               that rectangle; an empty one leaves the
++ *                               placement to Kodi
++ *  Kodi -> sink  DECLINE        Kodi shows no frame of any sink any more
++ *
++ * The sink sends a frame when it is due and keeps it until Kodi releases it,
++ * as Kodi scans the frame out from the memory the sink holds. Kodi releases
++ * every frame once the connection closes. Once its display planes cannot show
++ * a page together with its video, Kodi declines: it releases the frames it has
++ * and every frame it still receives without showing them, and a sink that
++ * connects later is offered no format.
++ *
++ * One sink at a time holds the display plane: the first to say HELLO, from
++ * that HELLO until its connection closes. A sink that says HELLO meanwhile is
++ * offered no format, and Kodi releases every frame of such a sink without
++ * showing it; its video is shown by other means. Once the holder's connection
++ * has closed, the next sink to say HELLO holds the plane.
++ */
++
++#ifndef KODI_WEB_VIDEO_H
++#define KODI_WEB_VIDEO_H
++
++#include <limits.h>
++#include <stdint.h>
++
++#define KODI_WEB_VIDEO_VERSION 1
++#define KODI_WEB_VIDEO_ENV "KODI_WEB_VIDEO_SOCKET"
++#define KODI_WEB_VIDEO_MAX_FORMATS 512
++#define KODI_WEB_VIDEO_MAX_PLANES 4
++
++enum kodi_web_video_type
++{
++  KODI_WEB_VIDEO_HELLO = 1,
++  KODI_WEB_VIDEO_HELLO_REPLY,
++  KODI_WEB_VIDEO_FRAME,
++  KODI_WEB_VIDEO_RELEASE,
++  KODI_WEB_VIDEO_CLEAR,
++  KODI_WEB_VIDEO_RECT,
++  KODI_WEB_VIDEO_DECLINE,
++};
++
++/* the matrix coefficients, as in ITU-T H.273 */
++enum kodi_web_video_matrix
++{
++  KODI_WEB_VIDEO_MATRIX_UNSPECIFIED = 0,
++  KODI_WEB_VIDEO_MATRIX_BT601,
++  KODI_WEB_VIDEO_MATRIX_BT709,
++  KODI_WEB_VIDEO_MATRIX_BT2020,
++};
++
++enum kodi_web_video_range
++{
++  KODI_WEB_VIDEO_RANGE_UNSPECIFIED = 0,
++  KODI_WEB_VIDEO_RANGE_LIMITED,
++  KODI_WEB_VIDEO_RANGE_FULL,
++};
++
++enum kodi_web_video_transfer
++{
++  KODI_WEB_VIDEO_TRANSFER_UNSPECIFIED = 0,
++  KODI_WEB_VIDEO_TRANSFER_SDR,
++  KODI_WEB_VIDEO_TRANSFER_PQ,
++  KODI_WEB_VIDEO_TRANSFER_HLG,
++};
++
++struct kodi_web_video_hello
++{
++  uint32_t type;
++  uint32_t version;
++};
++
++struct kodi_web_video_format
++{
++  uint32_t fourcc;
++  uint32_t pad;
++  uint64_t modifier;
++};
++
++struct kodi_web_video_hello_reply
++{
++  uint32_t type;
++  uint32_t version;
++  uint32_t format_count;
++  uint32_t held_frames;
++  struct kodi_web_video_format formats[KODI_WEB_VIDEO_MAX_FORMATS];
++  /* a node in /dev/dma_heap; empty for none */
++  char dma_heap[NAME_MAX + 1];
++};
++
++struct kodi_web_video_frame
++{
++  uint32_t type;
++  uint32_t id;
++  uint32_t width;
++  uint32_t height;
++  uint32_t fourcc;
++  uint32_t object_count;
++  uint64_t modifier;
++  uint32_t plane_count;
++  uint32_t object[KODI_WEB_VIDEO_MAX_PLANES];
++  uint32_t offset[KODI_WEB_VIDEO_MAX_PLANES];
++  uint32_t stride[KODI_WEB_VIDEO_MAX_PLANES];
++  /* pixel aspect ratio */
++  uint32_t par_n;
++  uint32_t par_d;
++  uint32_t matrix;
++  uint32_t range;
++  uint32_t transfer;
++};
++
++struct kodi_web_video_release
++{
++  uint32_t type;
++  uint32_t id;
++};
++
++struct kodi_web_video_clear
++{
++  uint32_t type;
++};
++
++struct kodi_web_video_rect
++{
++  uint32_t type;
++  int32_t x;
++  int32_t y;
++  int32_t width;
++  int32_t height;
++};
++
++struct kodi_web_video_decline
++{
++  uint32_t type;
++};
++
++#endif
+--- a/xbmc/cores/WebPlayer/wayland/test/CMakeLists.txt
++++ b/xbmc/cores/WebPlayer/wayland/test/CMakeLists.txt
+@@ -1,5 +1,6 @@
+ set(SOURCES TestWebHostWayland.cpp
+-            TestWebAudioServer.cpp)
++            TestWebAudioServer.cpp
++            TestWebVideoServer.cpp)
+ set(HEADERS)
+ 
+ core_add_test_library(webplayer_wayland_test)
+--- /dev/null
++++ b/xbmc/cores/WebPlayer/wayland/test/TestWebVideoServer.cpp
+@@ -0,0 +1,370 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "cores/WebPlayer/wayland/WebVideoServer.h"
++#include "cores/WebPlayer/wayland/kodi-web-video.h"
++
++#include <atomic>
++#include <cstdlib>
++#include <cstring>
++#include <memory>
++#include <mutex>
++#include <string>
++
++#include <gtest/gtest.h>
++#include <sys/mman.h>
++#include <sys/socket.h>
++#include <sys/un.h>
++#include <unistd.h>
++
++using namespace KODI::WEB;
++
++namespace
++{
++
++constexpr uint32_t FOURCC_NV12 = 'N' | 'V' << 8 | '1' << 16 | '2' << 24;
++constexpr uint64_t MODIFIER_LINEAR = 0;
++constexpr const char* DMA_HEAP = "system";
++
++class CObserver : public IWebVideoObserver
++{
++public:
++  void OnWebVideoFrame(CVideoBuffer* frame, const WebVideoFormat& format) override
++  {
++    ++m_frames;
++    frame->Release();
++  }
++  void OnWebVideoClear() override { ++m_clears; }
++  void OnWebVideoRect(const CRect& rect) override
++  {
++    std::unique_lock lock(m_rectLock);
++    m_rect = rect;
++  }
++
++  CRect Rect()
++  {
++    std::unique_lock lock(m_rectLock);
++    return m_rect;
++  }
++
++  std::atomic<int> m_frames{0};
++  std::atomic<int> m_clears{0};
++
++private:
++  std::mutex m_rectLock;
++  CRect m_rect;
++};
++
++class TestWebVideoServer : public testing::Test
++{
++protected:
++  void SetUp() override
++  {
++    char directory[] = "/tmp/kodi-web-video-XXXXXX";
++    ASSERT_NE(mkdtemp(directory), nullptr);
++    m_directory = directory;
++
++    m_server = std::make_unique<CWebVideoServer>();
++    m_server->SetObserver(&m_observer);
++    ASSERT_TRUE(m_server->Start(m_directory + "/video", {{FOURCC_NV12, MODIFIER_LINEAR}},
++                                [] { return std::string(DMA_HEAP); }));
++  }
++
++  void TearDown() override
++  {
++    m_server.reset();
++    rmdir(m_directory.c_str());
++  }
++
++  int Connect()
++  {
++    sockaddr_un addr{};
++    addr.sun_family = AF_UNIX;
++    m_server->GetPath().copy(addr.sun_path, sizeof(addr.sun_path) - 1);
++
++    const int fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
++    EXPECT_GE(fd, 0);
++    EXPECT_EQ(connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)), 0);
++    return fd;
++  }
++
++  // the server answers a sink's messages in their order, so its reply tells
++  // that it has handled all the sink sent before
++  static void Sync(int fd)
++  {
++    auto reply = std::make_unique<kodi_web_video_hello_reply>();
++    Hello(fd, *reply);
++  }
++
++  static void Hello(int fd, kodi_web_video_hello_reply& reply)
++  {
++    const kodi_web_video_hello hello{KODI_WEB_VIDEO_HELLO, KODI_WEB_VIDEO_VERSION};
++    ASSERT_EQ(send(fd, &hello, sizeof(hello), MSG_NOSIGNAL), static_cast<ssize_t>(sizeof(hello)));
++
++    do
++    {
++      ASSERT_GT(recv(fd, &reply, sizeof(reply), 0), 0);
++    } while (reply.type != KODI_WEB_VIDEO_HELLO_REPLY);
++  }
++
++  static void ExpectOffered(int fd, bool offered)
++  {
++    auto reply = std::make_unique<kodi_web_video_hello_reply>();
++    Hello(fd, *reply);
++    EXPECT_EQ(reply->format_count, offered ? 1u : 0u);
++    EXPECT_STREQ(reply->dma_heap, offered ? DMA_HEAP : "");
++  }
++
++  static void ExpectReleased(int fd, uint32_t id)
++  {
++    kodi_web_video_release release{};
++    ASSERT_EQ(recv(fd, &release, sizeof(release), 0), static_cast<ssize_t>(sizeof(release)));
++    EXPECT_EQ(release.type, static_cast<uint32_t>(KODI_WEB_VIDEO_RELEASE));
++    EXPECT_EQ(release.id, id);
++  }
++
++  // the server ends a closed connection before it serves one made later
++  void SyncClosed()
++  {
++    const int fd = Connect();
++    Sync(fd);
++    close(fd);
++  }
++
++  static void SendFrame(int fd, uint32_t id = 0)
++  {
++    const int memory = memfd_create("frame", MFD_CLOEXEC);
++    ASSERT_GE(memory, 0);
++
++    kodi_web_video_frame frame{};
++    frame.type = KODI_WEB_VIDEO_FRAME;
++    frame.id = id;
++    frame.width = 16;
++    frame.height = 16;
++    frame.fourcc = FOURCC_NV12;
++    frame.object_count = 1;
++    frame.plane_count = 1;
++    frame.stride[0] = 16;
++
++    alignas(cmsghdr) char control[CMSG_SPACE(sizeof(int))]{};
++    iovec iov{&frame, sizeof(frame)};
++    msghdr msg{};
++    msg.msg_iov = &iov;
++    msg.msg_iovlen = 1;
++    msg.msg_control = control;
++    msg.msg_controllen = sizeof(control);
++    cmsghdr* cmsg = CMSG_FIRSTHDR(&msg);
++    cmsg->cmsg_level = SOL_SOCKET;
++    cmsg->cmsg_type = SCM_RIGHTS;
++    cmsg->cmsg_len = CMSG_LEN(sizeof(int));
++    std::memcpy(CMSG_DATA(cmsg), &memory, sizeof(int));
++
++    EXPECT_EQ(sendmsg(fd, &msg, MSG_NOSIGNAL), static_cast<ssize_t>(sizeof(frame)));
++    close(memory);
++  }
++
++  static void SendClear(int fd)
++  {
++    const kodi_web_video_clear clear{KODI_WEB_VIDEO_CLEAR};
++    EXPECT_EQ(send(fd, &clear, sizeof(clear), MSG_NOSIGNAL), static_cast<ssize_t>(sizeof(clear)));
++  }
++
++  static void SendRect(int fd, const CRect& rect)
++  {
++    const kodi_web_video_rect message{
++        KODI_WEB_VIDEO_RECT, static_cast<int32_t>(rect.x1), static_cast<int32_t>(rect.y1),
++        static_cast<int32_t>(rect.Width()), static_cast<int32_t>(rect.Height())};
++    EXPECT_EQ(send(fd, &message, sizeof(message), MSG_NOSIGNAL),
++              static_cast<ssize_t>(sizeof(message)));
++  }
++
++  void ExpectPlacedAt(const CRect& expected)
++  {
++    const CRect placed = m_observer.Rect();
++    EXPECT_EQ(placed, expected) << "placed at " << placed.Width() << "x" << placed.Height() << "+"
++                                << placed.x1 << "+" << placed.y1;
++  }
++
++  CObserver m_observer;
++  std::unique_ptr<CWebVideoServer> m_server;
++  std::string m_directory;
++};
++
++} // unnamed namespace
++
++TEST_F(TestWebVideoServer, ClearThenCloseEndsTheVideoOnce)
++{
++  const int sink = Connect();
++  Sync(sink);
++  SendFrame(sink);
++  Sync(sink);
++  EXPECT_EQ(m_observer.m_frames, 1);
++  EXPECT_EQ(m_observer.m_clears, 0);
++
++  SendClear(sink);
++  Sync(sink);
++  EXPECT_EQ(m_observer.m_clears, 1);
++
++  close(sink);
++  SyncClosed();
++  EXPECT_EQ(m_observer.m_clears, 1);
++}
++
++TEST_F(TestWebVideoServer, CloseEndsTheVideo)
++{
++  const int sink = Connect();
++  Sync(sink);
++  SendFrame(sink);
++  Sync(sink);
++
++  close(sink);
++  SyncClosed();
++  EXPECT_EQ(m_observer.m_clears, 1);
++}
++
++TEST_F(TestWebVideoServer, OnlyTheSinkOfTheLastFrameEndsTheVideo)
++{
++  const int shown = Connect();
++  Sync(shown);
++  const int other = Connect();
++  SendFrame(shown);
++  Sync(shown);
++
++  SendClear(other);
++  Sync(other);
++  EXPECT_EQ(m_observer.m_clears, 0);
++
++  close(other);
++  SyncClosed();
++  EXPECT_EQ(m_observer.m_clears, 0);
++
++  close(shown);
++  SyncClosed();
++  EXPECT_EQ(m_observer.m_clears, 1);
++}
++
++TEST_F(TestWebVideoServer, ClearWithoutFrameEndsNothing)
++{
++  const int sink = Connect();
++  Sync(sink);
++  SendClear(sink);
++  Sync(sink);
++  EXPECT_EQ(m_observer.m_clears, 0);
++
++  close(sink);
++  SyncClosed();
++  EXPECT_EQ(m_observer.m_clears, 0);
++}
++
++TEST_F(TestWebVideoServer, ASecondSinkIsOfferedNoFormat)
++{
++  const int holder = Connect();
++  ExpectOffered(holder, true);
++
++  const int second = Connect();
++  ExpectOffered(second, false);
++  ExpectOffered(holder, true);
++
++  close(holder);
++  close(second);
++}
++
++TEST_F(TestWebVideoServer, TheNextSinkHoldsThePlaneOnceTheHolderCloses)
++{
++  const int holder = Connect();
++  ExpectOffered(holder, true);
++  const int refused = Connect();
++  ExpectOffered(refused, false);
++
++  close(holder);
++  SyncClosed();
++  ExpectOffered(refused, false);
++
++  const int next = Connect();
++  ExpectOffered(next, true);
++
++  close(refused);
++  close(next);
++}
++
++TEST_F(TestWebVideoServer, AFrameOfARefusedSinkIsReleasedUnshown)
++{
++  const int holder = Connect();
++  ExpectOffered(holder, true);
++  const int refused = Connect();
++  ExpectOffered(refused, false);
++
++  SendFrame(refused, 7);
++  ExpectReleased(refused, 7);
++  Sync(refused);
++  EXPECT_EQ(m_observer.m_frames, 0);
++
++  close(holder);
++  SyncClosed();
++  SendFrame(refused, 8);
++  ExpectReleased(refused, 8);
++  Sync(refused);
++  EXPECT_EQ(m_observer.m_frames, 0);
++  EXPECT_EQ(m_observer.m_clears, 0);
++
++  close(refused);
++}
++
++TEST_F(TestWebVideoServer, TheVideoIsPlacedWhereTheSinkHoldingThePlaneIs)
++{
++  const CRect placeA(100.0f, 200.0f, 900.0f, 650.0f);
++  const CRect placeB(1000.0f, 200.0f, 1800.0f, 650.0f);
++  const CRect movedA(100.0f, 300.0f, 900.0f, 750.0f);
++
++  const int a = Connect();
++  Sync(a);
++  SendRect(a, placeA);
++  SendFrame(a);
++  Sync(a);
++  ExpectPlacedAt(placeA);
++
++  const int b = Connect();
++  Sync(b);
++  SendRect(b, placeB);
++  SendFrame(b);
++  Sync(b);
++  EXPECT_EQ(m_observer.m_frames, 1);
++  ExpectPlacedAt(placeA);
++
++  SendRect(a, movedA);
++  Sync(a);
++  ExpectPlacedAt(movedA);
++
++  close(a);
++  close(b);
++}
++
++TEST_F(TestWebVideoServer, ASinkThatEndsLeavesThePlaceOfTheSinkHoldingThePlane)
++{
++  const CRect placeA(100.0f, 200.0f, 900.0f, 650.0f);
++  const CRect placeB(1000.0f, 200.0f, 1800.0f, 650.0f);
++
++  const int a = Connect();
++  Sync(a);
++  SendRect(a, placeA);
++  SendFrame(a);
++  Sync(a);
++
++  const int b = Connect();
++  Sync(b);
++  SendRect(b, placeB);
++  SendFrame(b);
++  SendClear(b);
++  close(b);
++  SyncClosed();
++  EXPECT_EQ(m_observer.m_frames, 1);
++  EXPECT_EQ(m_observer.m_clears, 0);
++  ExpectPlacedAt(placeA);
++
++  close(a);
++}

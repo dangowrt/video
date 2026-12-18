@@ -1,0 +1,132 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Daniel Golle <daniel@makrotopia.org>
+Date: Thu, 3 Dec 2026 18:56:04 +0000
+Subject: [PATCH] settings: run the built-in command of an action setting
+
+An action setting of an add-on runs the built-in command in its <data>
+element, while one of Kodi's own settings acts only where code handles
+its id. An image that adds an entry to a settings window through
+appliance.xml, for instance one that opens a web app with RunAddon, has
+nowhere to put such code.
+
+The settings window runs the command an action setting carries while
+the window is the only callback registered for the setting.
+
+Signed-off-by: Daniel Golle <daniel@makrotopia.org>
+---
+ xbmc/settings/lib/SettingsManager.cpp           | 12 ++++++++++++
+ xbmc/settings/lib/SettingsManager.h             |  9 +++++++++
+ xbmc/settings/lib/test/TestSettingsManager.cpp  | 17 +++++++++++++++++
+ .../windows/GUIWindowSettingsCategory.cpp       | 17 +++++++++++++++++
+ .../windows/GUIWindowSettingsCategory.h         |  1 +
+ 5 files changed, 56 insertions(+)
+
+--- a/xbmc/settings/lib/SettingsManager.cpp
++++ b/xbmc/settings/lib/SettingsManager.cpp
+@@ -451,6 +451,18 @@ void CSettingsManager::UnregisterCallbac
+     setting.callbacks.erase(callback);
+ }
+ 
++bool CSettingsManager::HasCallbackBesides(const std::string& id,
++                                          const ISettingCallback* callback) const
++{
++  std::shared_lock lock(m_settingsCritical);
++  const auto setting = FindSetting(id);
++  if (setting == m_settings.end())
++    return false;
++
++  return std::ranges::any_of(setting->second.callbacks, [callback](const ISettingCallback* other)
++                             { return other != callback; });
++}
++
+ void CSettingsManager::RegisterSettingType(const std::string &settingType, ISettingCreator *settingCreator)
+ {
+   std::unique_lock lock(m_critical);
+--- a/xbmc/settings/lib/SettingsManager.h
++++ b/xbmc/settings/lib/SettingsManager.h
+@@ -236,6 +236,15 @@ public:
+   void UnregisterCallback(ISettingCallback *callback);
+ 
+   /*!
++   \brief Checks whether an ISettingCallback implementation other than the
++   given one is registered for the given setting.
++
++   \param id Setting identifier
++   \param callback ISettingCallback implementation to leave out
++   */
++  bool HasCallbackBesides(const std::string& id, const ISettingCallback* callback) const;
++
++  /*!
+    \brief Registers a custom setting type and its ISettingCreator
+    implementation.
+ 
+--- a/xbmc/settings/lib/test/TestSettingsManager.cpp
++++ b/xbmc/settings/lib/test/TestSettingsManager.cpp
+@@ -308,3 +308,20 @@ TEST(TestSettingsManager, AWriteDuringAR
+   EXPECT_TRUE(secondResult);
+   EXPECT_EQ(1, setting->GetValue()) << "the second write reported success but did not survive";
+ }
++
++TEST(TestSettingsManager, HasCallbackBesides)
++{
++  CSettingsManager manager;
++  ISettingCallback window;
++  ISettingCallback handler;
++
++  manager.RegisterCallback(&window, {"test.action"});
++  EXPECT_FALSE(manager.HasCallbackBesides("test.action", &window));
++  EXPECT_FALSE(manager.HasCallbackBesides("test.other", &window));
++
++  manager.RegisterCallback(&handler, {"test.action"});
++  EXPECT_TRUE(manager.HasCallbackBesides("test.action", &window));
++
++  manager.UnregisterCallback(&handler);
++  EXPECT_FALSE(manager.HasCallbackBesides("test.action", &window));
++}
+--- a/xbmc/settings/windows/GUIWindowSettingsCategory.cpp
++++ b/xbmc/settings/windows/GUIWindowSettingsCategory.cpp
+@@ -13,10 +13,13 @@
+ #include "ServiceBroker.h"
+ #include "input/actions/Action.h"
+ #include "input/actions/ActionIDs.h"
++#include "messaging/ApplicationMessenger.h"
+ #include "settings/DisplaySettings.h"
+ #include "settings/Settings.h"
+ #include "settings/SettingsComponent.h"
++#include "settings/lib/Setting.h"
+ #include "settings/lib/SettingSection.h"
++#include "settings/lib/SettingsManager.h"
+ #include "settings/windows/GUIControlSettings.h"
+ #include "utils/log.h"
+ #include "view/ViewStateSettings.h"
+@@ -216,6 +219,20 @@ bool CGUIWindowSettingsCategory::Save()
+   return true;
+ }
+ 
++// an action setting without a handler of its own runs the built-in command it carries
++void CGUIWindowSettingsCategory::OnSettingAction(const std::shared_ptr<const CSetting>& setting)
++{
++  if (!setting || setting->GetType() != SettingType::Action)
++    return;
++
++  const auto action = std::static_pointer_cast<const CSettingAction>(setting);
++  if (!action->HasData() || GetSettingsManager()->HasCallbackBesides(setting->GetId(), this))
++    return;
++
++  CServiceBroker::GetAppMessenger()->PostMsg(TMSG_EXECUTE_BUILT_IN, -1, -1, nullptr,
++                                             action->GetData());
++}
++
+ CSettingsManager* CGUIWindowSettingsCategory::GetSettingsManager() const
+ {
+   return m_settings->GetSettingsManager();
+--- a/xbmc/settings/windows/GUIWindowSettingsCategory.h
++++ b/xbmc/settings/windows/GUIWindowSettingsCategory.h
+@@ -35,6 +35,7 @@ protected:
+   int GetSettingLevel() const override;
+   std::shared_ptr<CSettingSection> GetSection() override;
+   bool Save() override;
++  void OnSettingAction(const std::shared_ptr<const CSetting>& setting) override;
+ 
+   // implementation of CGUIDialogSettingsManagerBase
+   CSettingsManager* GetSettingsManager() const override;

@@ -1,0 +1,365 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Daniel Golle <daniel@makrotopia.org>
+Date: Sun, 8 Nov 2026 09:01:45 +0000
+Subject: [PATCH] WebPlayer: let web apps use the files of web app modules
+
+Web apps of one kind share user scripts, such as the HbbTV terminal
+that broadcasters' apps run on, and each app had to ship its own copy.
+A new add-on type, kodi.webapp.module, holds such files: a web app
+imports the module and names a file of it in its manifest as
+<userscript addon="module id">path</userscript>, and likewise in a
+<contentfilter>, so the app keeps the order of its scripts. Modules are
+hidden like other add-on libraries.
+
+The client knows a module's file as "<module id>.<file name>", so files
+of the app and of its modules never replace one another in the client,
+which keys content filters by name. The web player refuses to open an
+app that names a file of an add-on it does not import, a file that does
+not exist, one whose name the client rejects, or two content filters of
+one name. The files are looked up again when the view is configured,
+and one that has gone missing since ends the open with the same
+message, naming the file.
+
+Signed-off-by: Daniel Golle <daniel@makrotopia.org>
+---
+ addons/kodi.webapp/addon.xml                  |   1 +
+ addons/kodi.webapp/module.xsd                 |  14 ++
+ addons/kodi.webapp/webapp.xsd                 |  11 +-
+ .../resources/strings.po                      |  14 +-
+ xbmc/addons/AddonBuilder.cpp                  |   1 +
+ xbmc/addons/addoninfo/AddonInfo.cpp           |   3 +-
+ xbmc/addons/addoninfo/AddonType.cpp           |   1 +
+ xbmc/addons/addoninfo/AddonType.h             |   1 +
+ xbmc/cores/WebPlayer/WebClientManager.cpp     | 132 +++++++++++++++---
+ xbmc/cores/WebPlayer/WebClientManager.h       |   1 +
+ 10 files changed, 159 insertions(+), 20 deletions(-)
+ create mode 100644 addons/kodi.webapp/module.xsd
+
+--- a/addons/kodi.webapp/addon.xml
++++ b/addons/kodi.webapp/addon.xml
+@@ -5,4 +5,5 @@
+     <import addon="xbmc.core" version="0.1.0"/>
+   </requires>
+   <extension-point id="webapp" schema="webapp.xsd"/>
++  <extension-point id="webapp.module" schema="module.xsd"/>
+ </addon>
+--- /dev/null
++++ b/addons/kodi.webapp/module.xsd
+@@ -0,0 +1,14 @@
++<?xml version="1.0" encoding="UTF-8"?>
++<!DOCTYPE schema PUBLIC "-//W3C//DTD XMLSCHEMA 200102//EN" "http://www.w3.org/2001/XMLSchema.dtd">
++<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
++  <xs:element name="extension">
++    <xs:complexType>
++      <xs:attribute name="point" type="simpleIdentifier" use="required"/>
++    </xs:complexType>
++  </xs:element>
++  <xs:simpleType name="simpleIdentifier">
++    <xs:restriction base="xs:string">
++      <xs:pattern value="kodi\.webapp\.module"/>
++    </xs:restriction>
++  </xs:simpleType>
++</xs:schema>
+--- a/addons/kodi.webapp/webapp.xsd
++++ b/addons/kodi.webapp/webapp.xsd
+@@ -22,11 +22,20 @@
+             </xs:simpleContent>
+           </xs:complexType>
+         </xs:element>
+-        <xs:element name="userscript" type="xs:string"/>
++        <xs:element name="userscript">
++          <xs:complexType>
++            <xs:simpleContent>
++              <xs:extension base="xs:string">
++                <xs:attribute name="addon" type="xs:string"/>
++              </xs:extension>
++            </xs:simpleContent>
++          </xs:complexType>
++        </xs:element>
+         <xs:element name="contentfilter">
+           <xs:complexType>
+             <xs:simpleContent>
+               <xs:extension base="xs:string">
++                <xs:attribute name="addon" type="xs:string"/>
+                 <xs:attribute name="list" type="xs:string"/>
+               </xs:extension>
+             </xs:simpleContent>
+--- a/addons/resource.language.en_gb/resources/strings.po
++++ b/addons/resource.language.en_gb/resources/strings.po
+@@ -26006,7 +26006,19 @@ msgctxt "#40258"
+ msgid "The settings of the web app cannot be loaded."
+ msgstr ""
+ 
+-#empty strings from id 40259 to 40273
++#. Name of the add-on type that holds files web apps share
++#: xbmc/addons/addoninfo/AddonInfo.cpp
++msgctxt "#40259"
++msgid "Web app modules"
++msgstr ""
++
++#. Notification text when a file a web app names cannot be used
++#: xbmc/cores/WebPlayer/WebClientManager.cpp
++msgctxt "#40260"
++msgid "The web app's file {0:s} is missing or cannot be used."
++msgstr ""
++
++#empty strings from id 40261 to 40273
+ 
+ #. Notification text when the web client could not be started
+ #: xbmc/cores/WebPlayer/WebClientManager.cpp
+--- a/xbmc/addons/AddonBuilder.cpp
++++ b/xbmc/addons/AddonBuilder.cpp
+@@ -86,6 +86,7 @@ AddonPtr CAddonBuilder::Generate(const A
+     case AddonType::SCRIPT_MODULE:
+     case AddonType::SUBTITLE_MODULE:
+     case AddonType::SCRIPT_WEATHER:
++    case AddonType::WEBAPP_MODULE:
+       return std::make_shared<CAddon>(info, type);
+     case AddonType::WEBAPP:
+       return std::make_shared<CWebApp>(info);
+--- a/xbmc/addons/addoninfo/AddonInfo.cpp
++++ b/xbmc/addons/addoninfo/AddonInfo.cpp
+@@ -39,7 +39,7 @@ struct TypeMapping
+ };
+ 
+ // clang-format off
+-static constexpr const std::array<TypeMapping, 43> types =
++static constexpr const std::array<TypeMapping, 44> types =
+   {{
+    {"unknown",                           "", AddonType::UNKNOWN,                 0, AddonInstanceSupport::SUPPORT_NONE,      "" },
+    {"xbmc.metadata.scraper.albums",      "", AddonType::SCRAPER_ALBUMS,      24016, AddonInstanceSupport::SUPPORT_NONE,      "DefaultAddonAlbumInfo.png" },
+@@ -84,6 +84,7 @@ static constexpr const std::array<TypeMa
+    {"kodi.vfs",                          "", AddonType::VFS,                 39013, AddonInstanceSupport::SUPPORT_MANDATORY, "DefaultAddonVfs.png" },
+    {"kodi.imagedecoder",                 "", AddonType::IMAGEDECODER,        39015, AddonInstanceSupport::SUPPORT_MANDATORY, "DefaultAddonImageDecoder.png" },
+    {"kodi.webapp",                       "", AddonType::WEBAPP,              40243, AddonInstanceSupport::SUPPORT_NONE,      "DefaultAddonWebSkin.png" },
++   {"kodi.webapp.module",                "", AddonType::WEBAPP_MODULE,       40259, AddonInstanceSupport::SUPPORT_NONE,      "DefaultAddonLibrary.png" },
+   }};
+ // clang-format on
+ 
+--- a/xbmc/addons/addoninfo/AddonType.cpp
++++ b/xbmc/addons/addoninfo/AddonType.cpp
+@@ -21,6 +21,7 @@ constexpr CSet dependencyTypes{
+     AddonType::SCRAPER_LIBRARY,
+     AddonType::SCRIPT_LIBRARY,
+     AddonType::SCRIPT_MODULE,
++    AddonType::WEBAPP_MODULE,
+ };
+ }
+ 
+--- a/xbmc/addons/addoninfo/AddonType.h
++++ b/xbmc/addons/addoninfo/AddonType.h
+@@ -57,6 +57,7 @@ enum class AddonType
+   GAME_CONTROLLER,
+   VIDEOCODEC,
+   WEBAPP,
++  WEBAPP_MODULE,
+ 
+   /**
+     * @brief virtual addon types
+--- a/xbmc/cores/WebPlayer/WebClientManager.cpp
++++ b/xbmc/cores/WebPlayer/WebClientManager.cpp
+@@ -18,7 +18,7 @@
+ #include "addons/Addon.h"
+ #include "addons/AddonEvents.h"
+ #include "addons/AddonManager.h"
+-#include "addons/LanguageResource.h"
++#include "addons/addoninfo/AddonInfo.h"
+ #include "addons/addoninfo/AddonType.h"
+ #include "application/ApplicationComponents.h"
+ #include "application/ApplicationPlayer.h"
+@@ -137,6 +137,94 @@ const ADDON::CAddonType* WebAppType(cons
+   return webapp ? webapp->Type(ADDON::AddonType::WEBAPP) : nullptr;
+ }
+ 
++struct WebAppFile
++{
++  std::string path;
++  std::string name;
++  bool script;
++};
++
++ADDON::AddonPtr FileOwnerOf(const ADDON::AddonPtr& webapp, const std::string& id)
++{
++  if (id.empty())
++    return webapp;
++
++  const auto& dependencies = webapp->GetDependencies();
++  if (std::none_of(dependencies.begin(), dependencies.end(),
++                   [&id](const ADDON::DependencyInfo& dependency) { return dependency.id == id; }))
++    return nullptr;
++
++  ADDON::AddonPtr module;
++  if (!CServiceBroker::GetAddonMgr().GetAddon(id, module, ADDON::AddonType::WEBAPP_MODULE,
++                                              ADDON::OnlyEnabled::CHOICE_YES))
++    return nullptr;
++  return module;
++}
++
++std::string WebAppFileError(const IWebHost& host,
++                            const ADDON::AddonPtr& owner,
++                            const std::string& path,
++                            const std::string& name,
++                            std::set<std::string>* names)
++{
++  if (!owner)
++    return "is in no web app module the app imports";
++  if (!XFILE::CFile::Exists(path))
++    return "does not exist";
++  if (!host.IsValidName(name))
++    return "cannot name a file of the web client";
++  // the web client replaces a content filter by one of the same name
++  if (names && !names->insert(name).second)
++    return "has the name of another file of the app";
++  return {};
++}
++
++//! The user scripts and content filter files of a web app, with the names the client knows them by
++bool WebAppFilesOf(const IWebHost& host,
++                   const ADDON::AddonPtr& webapp,
++                   const ADDON::CAddonType& type,
++                   std::vector<WebAppFile>& files,
++                   std::string& failed)
++{
++  std::set<std::string> filterNames;
++  for (const auto& [element, values] : type.GetValues())
++  {
++    const bool script = element == "userscript";
++    if (!script && (element != "contentfilter" || !values.GetValue("contentfilter@list").empty()))
++      continue;
++
++    const std::string file = values.GetValue(element).asString();
++    const std::string id = values.GetValue(element + "@addon").asString();
++    const ADDON::AddonPtr owner = FileOwnerOf(webapp, id);
++    const std::string path = owner ? URIUtils::AddFileToFolder(owner->Path(), file) : file;
++    const std::string name =
++        id.empty() ? URIUtils::GetFileName(file) : id + "." + URIUtils::GetFileName(file);
++    const std::string error =
++        WebAppFileError(host, owner, path, name, script ? nullptr : &filterNames);
++    if (!error.empty())
++    {
++      failed = id.empty() ? file : id + "/" + file;
++      CLog::Log(LOGERROR, "CWebClientManager::{}: {}: {} {}", __FUNCTION__, webapp->ID(), failed,
++                error);
++      return false;
++    }
++    files.push_back({path, name, script});
++  }
++  return true;
++}
++
++bool WebAppFilesUsable(const IWebHost& host, const std::string& profile, std::string& failed)
++{
++  ADDON::AddonPtr addon;
++  if (!CServiceBroker::GetAddonMgr().GetAddon(profile, addon, ADDON::AddonType::WEBAPP,
++                                              ADDON::OnlyEnabled::CHOICE_YES))
++    return true;
++
++  const ADDON::CAddonType* type = WebAppType(std::dynamic_pointer_cast<ADDON::CAddon>(addon));
++  std::vector<WebAppFile> files;
++  return !type || WebAppFilesOf(host, addon, *type, files, failed);
++}
++
+ void AddFilterListsOf(const ADDON::AddonPtr& addon, std::set<std::string>& lists)
+ {
+   const ADDON::CAddonType* type = WebAppType(std::dynamic_pointer_cast<ADDON::CAddon>(addon));
+@@ -472,6 +560,17 @@ bool CWebClientManager::RequestView(cons
+     return false;
+   }
+ 
++  std::string failed;
++  lock.lock();
++  const bool usable = m_host && WebAppFilesUsable(*m_host, profile, failed);
++  lock.unlock();
++  if (!usable)
++  {
++    const auto& localizeStrings = CServiceBroker::GetResourcesComponent().GetLocalizeStrings();
++    NotifyOpenError(profile, StringUtils::Format(localizeStrings.Get(40260), failed));
++    return false;
++  }
++
+   const std::string uplink = UplinkOf(profile);
+ 
+   lock.lock();
+@@ -780,30 +879,27 @@ bool CWebClientManager::ConfigureViewFro
+   if (!userAgent.empty())
+     m_host->SetUserAgent(profile, userAgent);
+ 
++  std::vector<WebAppFile> files;
++  if (!WebAppFilesOf(*m_host, addon, *type, files, failed))
++    return false;
++
+   for (const auto& [element, values] : type->GetValues())
+   {
++    const std::string list = values.GetValue("contentfilter@list").asString();
+     if (element == "viewport")
+-    {
+       m_host->SetViewport(profile, std::max(values.GetValue("viewport@width").asInteger(), 0),
+                           std::max(values.GetValue("viewport@height").asInteger(), 0));
+-      continue;
+-    }
+-
+-    const std::string list = values.GetValue("contentfilter@list").asString();
+-    if (element == "contentfilter" && !list.empty())
++    else if (element == "contentfilter" && !list.empty())
+     {
+       if (m_filterLists)
+         m_filterLists->Want(list);
+       m_host->AddContentFilterList(profile, list);
+-      continue;
+     }
++  }
+ 
+-    const bool script = element == "userscript";
+-    if (!script && element != "contentfilter")
+-      continue;
+-
+-    const std::string file = values.GetValue(element).asString();
+-    if (!SendProfileFile(profile, URIUtils::AddFileToFolder(webapp->Path(), file), script, failed))
++  for (const WebAppFile& file : files)
++  {
++    if (!SendProfileFile(profile, file.path, file.name, file.script, failed))
+       return false;
+   }
+   return true;
+@@ -856,7 +952,7 @@ bool CWebClientManager::SendProfileFiles
+ 
+   for (const std::string& file : files)
+   {
+-    if (!SendProfileFile(profile, file, scripts, failed))
++    if (!SendProfileFile(profile, file, URIUtils::GetFileName(file), scripts, failed))
+       return false;
+   }
+   return true;
+@@ -864,10 +960,10 @@ bool CWebClientManager::SendProfileFiles
+ 
+ bool CWebClientManager::SendProfileFile(const std::string& profile,
+                                         const std::string& file,
++                                        const std::string& name,
+                                         bool script,
+                                         std::string& failed)
+ {
+-  const std::string name = URIUtils::GetFileName(file);
+   if (script ? m_host->AddUserScript(profile, name, file)
+              : m_host->AddContentFilter(profile, name, file))
+     return true;
+@@ -901,7 +997,9 @@ void CWebClientManager::OnViewCreated(co
+     return;
+   }
+ 
+-  OnViewError(profile, WebViewError::CONFIG_FAILED, failed + " is missing or cannot be used");
++  const auto& localizeStrings = CServiceBroker::GetResourcesComponent().GetLocalizeStrings();
++  OnViewError(profile, WebViewError::CONFIG_FAILED,
++              StringUtils::Format(localizeStrings.Get(40260), failed));
+ }
+ 
+ void CWebClientManager::OnViewUnavailable(const std::string& profile, const std::string& message)
+--- a/xbmc/cores/WebPlayer/WebClientManager.h
++++ b/xbmc/cores/WebPlayer/WebClientManager.h
+@@ -258,6 +258,7 @@ private:
+                         std::string& failed);
+   bool SendProfileFile(const std::string& profile,
+                        const std::string& file,
++                       const std::string& name,
+                        bool script,
+                        std::string& failed);
+   CObserverCall ObserverOf(const std::string& profile);

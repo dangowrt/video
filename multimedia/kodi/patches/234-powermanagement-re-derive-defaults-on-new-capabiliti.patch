@@ -1,0 +1,163 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Daniel Golle <daniel@makrotopia.org>
+Date: Mon, 7 Dec 2026 18:19:18 +0000
+Subject: [PATCH] powermanagement: re-derive defaults on new capabilities
+
+CPowerManager derives the default of the shutdown function setting from
+the backend's Can*() once, during start-up. A backend that learns what
+the system offers only later, from a service it talks to, then gets a
+default derived from no capabilities at all. IPowerEventsCallback gains
+OnCapabilitiesChanged(), which a backend calls from PumpPowerEvents() on
+the application thread with the complete set it knows, and CPowerManager
+derives the default again from that set. A setting left at its default
+holds the derived value, so the derivation starts from the defined
+default then and gives the same result for the same capabilities; a
+setting reset to a default derived from an earlier choice can therefore
+change once more at the next report, as it already does at the next
+start.
+
+Signed-off-by: Daniel Golle <daniel@makrotopia.org>
+---
+ xbmc/powermanagement/IPowerSyscall.h  | 10 +++++++
+ xbmc/powermanagement/PowerManager.cpp | 38 +++++++++++++++++++--------
+ xbmc/powermanagement/PowerManager.h   |  4 +++
+ 3 files changed, 41 insertions(+), 11 deletions(-)
+
+--- a/xbmc/powermanagement/IPowerSyscall.h
++++ b/xbmc/powermanagement/IPowerSyscall.h
+@@ -8,6 +8,14 @@
+ 
+ #pragma once
+ 
++struct PowerCapabilities
++{
++  bool powerdown{false};
++  bool suspend{false};
++  bool hibernate{false};
++  bool reboot{false};
++};
++
+ class IPowerEventsCallback
+ {
+ public:
+@@ -17,6 +25,8 @@ public:
+   virtual void OnWake() = 0;
+ 
+   virtual void OnLowBattery() = 0;
++
++  virtual void OnCapabilitiesChanged(const PowerCapabilities& capabilities) = 0;
+ };
+ 
+ class IPowerSyscall;
+--- a/xbmc/powermanagement/PowerManager.cpp
++++ b/xbmc/powermanagement/PowerManager.cpp
+@@ -62,6 +62,11 @@ void CPowerManager::Initialize()
+ 
+ void CPowerManager::SetDefaults()
+ {
++  DeriveShutdownState({CanPowerdown(), CanSuspend(), CanHibernate(), CanReboot()});
++}
++
++void CPowerManager::DeriveShutdownState(const PowerCapabilities& capabilities)
++{
+   auto setting = m_settings->GetSetting(CSettings::SETTING_POWERMANAGEMENT_SHUTDOWNSTATE);
+   if (!setting)
+   {
+@@ -70,7 +75,13 @@ void CPowerManager::SetDefaults()
+     return;
+   }
+ 
+-  int defaultShutdown = m_settings->GetInt(CSettings::SETTING_POWERMANAGEMENT_SHUTDOWNSTATE);
++  const auto shutdownState = std::static_pointer_cast<CSettingInt>(setting);
++  if (!m_definedShutdownState)
++    m_definedShutdownState = shutdownState->GetDefault();
++
++  int defaultShutdown = shutdownState->IsDefault()
++                            ? *m_definedShutdownState
++                            : m_settings->GetInt(CSettings::SETTING_POWERMANAGEMENT_SHUTDOWNSTATE);
+ 
+   switch (defaultShutdown)
+   {
+@@ -81,35 +92,35 @@ void CPowerManager::SetDefaults()
+         defaultShutdown = POWERSTATE_SHUTDOWN;
+     break;
+     case POWERSTATE_HIBERNATE:
+-      if (!CServiceBroker::GetPowerManager().CanHibernate())
++      if (!capabilities.hibernate)
+       {
+-        if (CServiceBroker::GetPowerManager().CanSuspend())
++        if (capabilities.suspend)
+           defaultShutdown = POWERSTATE_SUSPEND;
+         else
+-          defaultShutdown = CServiceBroker::GetPowerManager().CanPowerdown() ? POWERSTATE_SHUTDOWN : POWERSTATE_QUIT;
++          defaultShutdown = capabilities.powerdown ? POWERSTATE_SHUTDOWN : POWERSTATE_QUIT;
+       }
+     break;
+     case POWERSTATE_SUSPEND:
+-      if (!CServiceBroker::GetPowerManager().CanSuspend())
++      if (!capabilities.suspend)
+       {
+-        if (CServiceBroker::GetPowerManager().CanHibernate())
++        if (capabilities.hibernate)
+           defaultShutdown = POWERSTATE_HIBERNATE;
+         else
+-          defaultShutdown = CServiceBroker::GetPowerManager().CanPowerdown() ? POWERSTATE_SHUTDOWN : POWERSTATE_QUIT;
++          defaultShutdown = capabilities.powerdown ? POWERSTATE_SHUTDOWN : POWERSTATE_QUIT;
+       }
+     break;
+     case POWERSTATE_SHUTDOWN:
+-      if (!CServiceBroker::GetPowerManager().CanPowerdown())
++      if (!capabilities.powerdown)
+       {
+-        if (CServiceBroker::GetPowerManager().CanSuspend())
++        if (capabilities.suspend)
+           defaultShutdown = POWERSTATE_SUSPEND;
+         else
+-          defaultShutdown = CServiceBroker::GetPowerManager().CanHibernate() ? POWERSTATE_HIBERNATE : POWERSTATE_QUIT;
++          defaultShutdown = capabilities.hibernate ? POWERSTATE_HIBERNATE : POWERSTATE_QUIT;
+       }
+     break;
+   }
+ 
+-  std::static_pointer_cast<CSettingInt>(setting)->SetDefault(defaultShutdown);
++  shutdownState->SetDefault(defaultShutdown);
+ }
+ 
+ bool CPowerManager::Powerdown()
+@@ -265,6 +276,11 @@ void CPowerManager::OnLowBattery()
+   CServiceBroker::GetAnnouncementManager()->Announce(ANNOUNCEMENT::System, "OnLowBattery");
+ }
+ 
++void CPowerManager::OnCapabilitiesChanged(const PowerCapabilities& capabilities)
++{
++  DeriveShutdownState(capabilities);
++}
++
+ void CPowerManager::StorePlayerState()
+ {
+   auto& components = CServiceBroker::GetAppComponents();
+--- a/xbmc/powermanagement/PowerManager.h
++++ b/xbmc/powermanagement/PowerManager.h
+@@ -11,6 +11,7 @@
+ #include "IPowerSyscall.h"
+ 
+ #include <memory>
++#include <optional>
+ #include <string>
+ #include <utility>
+ #include <vector>
+@@ -56,6 +57,8 @@ private:
+   void OnSleep() override;
+   void OnWake() override;
+   void OnLowBattery() override;
++  void OnCapabilitiesChanged(const PowerCapabilities& capabilities) override;
++  void DeriveShutdownState(const PowerCapabilities& capabilities);
+   void RestorePlayerState();
+   void StorePlayerState();
+ 
+@@ -65,4 +68,5 @@ private:
+   std::unique_ptr<IPowerSyscall> m_instance;
+   std::unique_ptr<CFileItem> m_lastPlayedFileItem;
+   std::string m_lastUsedPlayer;
++  std::optional<int> m_definedShutdownState;
+ };

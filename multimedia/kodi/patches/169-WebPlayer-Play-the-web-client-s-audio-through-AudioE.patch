@@ -1,0 +1,2285 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Daniel Golle <daniel@makrotopia.org>
+Date: Tue, 3 Nov 2026 17:07:13 +0000
+Subject: [PATCH] [WebPlayer] Play the web client's audio through AudioEngine
+
+The browser's audio plays through Kodi's audio engine over a socket of
+its own, which Kodi names in KODI_WEB_AUDIO_SOCKET: every audio sink of
+the web client connects there and plays as one stream of the engine. A
+sink learns the PCM encodings Kodi takes and the sample rates at which
+it passes AC3, E-AC3 and DTS through, and sends PCM or IEC 61937 bursts.
+Kodi publishes in a page of shared memory how far it got and the
+engine's delay, so that the sink reports its delay without asking, and
+the sink flushes and pauses through the same page. CWebAudioSink plays
+what one sink sends as a stream of the engine, ends that stream on a
+format it cannot play and drops what the sink sends until a playable
+format follows, and the Wayland binding's CWebAudioServer carries the
+sinks' connections to it. kodi-web-audio.h defines the protocol for both
+ends.
+
+Signed-off-by: Daniel Golle <daniel@makrotopia.org>
+---
+ xbmc/cores/WebPlayer/CMakeLists.txt           |   2 +
+ xbmc/cores/WebPlayer/WebAudioSink.cpp         | 430 ++++++++++++++
+ xbmc/cores/WebPlayer/WebAudioSink.h           | 212 +++++++
+ xbmc/cores/WebPlayer/test/CMakeLists.txt      |   3 +-
+ .../cores/WebPlayer/test/TestWebAudioSink.cpp | 347 +++++++++++
+ xbmc/cores/WebPlayer/wayland/CMakeLists.txt   |   9 +-
+ .../WebPlayer/wayland/WebAudioServer.cpp      | 541 ++++++++++++++++++
+ xbmc/cores/WebPlayer/wayland/WebAudioServer.h |  89 +++
+ .../WebPlayer/wayland/WebHostWayland.cpp      |  11 +
+ xbmc/cores/WebPlayer/wayland/WebHostWayland.h |   7 +-
+ xbmc/cores/WebPlayer/wayland/kodi-web-audio.h | 173 ++++++
+ .../WebPlayer/wayland/test/CMakeLists.txt     |   3 +-
+ .../wayland/test/TestWebAudioServer.cpp       | 297 ++++++++++
+ 13 files changed, 2117 insertions(+), 7 deletions(-)
+ create mode 100644 xbmc/cores/WebPlayer/WebAudioSink.cpp
+ create mode 100644 xbmc/cores/WebPlayer/WebAudioSink.h
+ create mode 100644 xbmc/cores/WebPlayer/test/TestWebAudioSink.cpp
+ create mode 100644 xbmc/cores/WebPlayer/wayland/WebAudioServer.cpp
+ create mode 100644 xbmc/cores/WebPlayer/wayland/WebAudioServer.h
+ create mode 100644 xbmc/cores/WebPlayer/wayland/kodi-web-audio.h
+ create mode 100644 xbmc/cores/WebPlayer/wayland/test/TestWebAudioServer.cpp
+
+--- a/xbmc/cores/WebPlayer/CMakeLists.txt
++++ b/xbmc/cores/WebPlayer/CMakeLists.txt
+@@ -1,6 +1,7 @@
+ if(TARGET ${APP_NAME_LC}::WaylandServer)
+   set(SOURCES GUIDialogWebOSD.cpp
+               GUIWindowFullScreenWeb.cpp
++              WebAudioSink.cpp
+               WebClientManager.cpp
+               WebPlayer.cpp)
+ 
+@@ -8,6 +9,7 @@ if(TARGET ${APP_NAME_LC}::WaylandServer)
+               GUIWindowFullScreenWeb.h
+               IWebHost.h
+               WebApp.h
++              WebAudioSink.h
+               WebClientManager.h
+               WebPlayer.h
+               WebPlayerDefs.h)
+--- /dev/null
++++ b/xbmc/cores/WebPlayer/WebAudioSink.cpp
+@@ -0,0 +1,430 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "WebAudioSink.h"
++
++#include "ServiceBroker.h"
++#include "cores/AudioEngine/Interfaces/AEStream.h"
++#include "cores/AudioEngine/Utils/AEPackIEC61937.h"
++#include "utils/log.h"
++
++#include <algorithm>
++#include <bit>
++#include <cstring>
++#include <utility>
++
++using namespace KODI::WEB;
++
++namespace
++{
++
++bool IsNativeOrder(bool bigEndian)
++{
++  return bigEndian == (std::endian::native == std::endian::big);
++}
++
++// the engine takes PCM in its native byte order and 24 bits at the top of 32-bit words only,
++// the other layouts are repacked sample by sample on the way in
++bool GetPcmLayout(WebAudioEncoding encoding, bool bigEndian, PcmLayout& layout)
++{
++  switch (encoding)
++  {
++    case WebAudioEncoding::U8:
++      layout = {AE_FMT_U8, 1, 1, false, false};
++      return true;
++    case WebAudioEncoding::S16:
++      layout = {AE_FMT_S16NE, 2, 2, bigEndian, false};
++      return true;
++    case WebAudioEncoding::S24:
++      layout = {AE_FMT_S24NE4MSB, 3, 4, bigEndian, true};
++      return true;
++    case WebAudioEncoding::S24_32:
++      layout = {AE_FMT_S24NE4MSB, 4, 4, bigEndian, true};
++      return true;
++    case WebAudioEncoding::S32:
++      layout = {AE_FMT_S32NE, 4, 4, bigEndian, false};
++      return true;
++    case WebAudioEncoding::F32:
++      layout = {AE_FMT_FLOAT, 4, 4, bigEndian, false};
++      return true;
++    case WebAudioEncoding::F64:
++      layout = {AE_FMT_DOUBLE, 8, 8, bigEndian, false};
++      return true;
++    default:
++      return false;
++  }
++}
++
++bool IsPcm(WebAudioEncoding encoding)
++{
++  PcmLayout layout;
++  return GetPcmLayout(encoding, false, layout);
++}
++
++bool IsEngineLayout(const PcmLayout& layout)
++{
++  return !layout.repack && (layout.wireBytes == 1 || IsNativeOrder(layout.bigEndian));
++}
++
++int32_t Read24(const uint8_t* sample, const PcmLayout& layout)
++{
++  // the significant bytes of a 4-byte S24_32 word are its low three
++  const uint8_t* bytes = layout.bigEndian ? sample + layout.wireBytes - 3 : sample;
++  const uint32_t value = layout.bigEndian ? (bytes[0] << 16) | (bytes[1] << 8) | bytes[2]
++                                          : bytes[0] | (bytes[1] << 8) | (bytes[2] << 16);
++  return static_cast<int32_t>(value << 8);
++}
++
++void AppendPcm(const PcmLayout& layout, const uint8_t* data, size_t size, std::vector<uint8_t>& out)
++{
++  const size_t samples = size / layout.wireBytes;
++  const size_t start = out.size();
++
++  if (IsEngineLayout(layout))
++  {
++    out.insert(out.end(), data, data + samples * layout.wireBytes);
++    return;
++  }
++
++  out.resize(start + samples * layout.engineBytes);
++  uint8_t* dst = out.data() + start;
++  for (size_t i = 0; i < samples; ++i, data += layout.wireBytes, dst += layout.engineBytes)
++  {
++    if (layout.repack)
++    {
++      const int32_t value = Read24(data, layout);
++      memcpy(dst, &value, sizeof(value));
++    }
++    else
++    {
++      std::reverse_copy(data, data + layout.wireBytes, dst);
++    }
++  }
++}
++
++CAEStreamInfo::DataType RawType(WebAudioEncoding encoding)
++{
++  switch (encoding)
++  {
++    case WebAudioEncoding::AC3:
++      return CAEStreamInfo::STREAM_TYPE_AC3;
++    case WebAudioEncoding::EAC3:
++      return CAEStreamInfo::STREAM_TYPE_EAC3;
++    case WebAudioEncoding::DTS:
++      return CAEStreamInfo::STREAM_TYPE_DTS_512;
++    default:
++      return CAEStreamInfo::STREAM_TYPE_NULL;
++  }
++}
++
++} // unnamed namespace
++
++CWebAudioEngineTarget::~CWebAudioEngineTarget()
++{
++  Close();
++}
++
++bool CWebAudioEngineTarget::SupportsRaw(AEAudioFormat& format)
++{
++  IAE* ae = CServiceBroker::GetActiveAE();
++  return ae && ae->SupportsRaw(format);
++}
++
++bool CWebAudioEngineTarget::Open(AEAudioFormat& format)
++{
++  IAE* ae = CServiceBroker::GetActiveAE();
++  if (ae)
++    m_stream = ae->MakeStream(format);
++  return m_stream != nullptr;
++}
++
++void CWebAudioEngineTarget::Close()
++{
++  if (!m_stream)
++    return;
++
++  m_stream.get_deleter().setFinish(false);
++  m_stream.reset();
++}
++
++unsigned int CWebAudioEngineTarget::AddData(const uint8_t* data, unsigned int frames)
++{
++  return m_stream->AddData(&data, 0, frames, nullptr);
++}
++
++void CWebAudioEngineTarget::Pause()
++{
++  m_stream->Pause();
++}
++
++void CWebAudioEngineTarget::Resume()
++{
++  m_stream->Resume();
++}
++
++void CWebAudioEngineTarget::Flush()
++{
++  m_stream->Flush();
++}
++
++double CWebAudioEngineTarget::GetDelay()
++{
++  return m_stream->GetDelay();
++}
++
++CWebAudioSink::CWebAudioSink(std::unique_ptr<IWebAudioTarget> target,
++                             IWebAudioSinkObserver& observer)
++  : m_target(std::move(target)),
++    m_observer(observer),
++    m_frame(MAX_IEC61937_PACKET)
++{
++}
++
++CWebAudioSink::~CWebAudioSink()
++{
++  Close();
++  delete[] m_parsed;
++}
++
++bool CWebAudioSink::IsDirect(WebAudioEncoding encoding, bool bigEndian)
++{
++  PcmLayout layout;
++  return GetPcmLayout(encoding, bigEndian, layout) && IsEngineLayout(layout);
++}
++
++bool CWebAudioSink::SupportsPassthrough(WebAudioEncoding encoding, unsigned int sampleRate)
++{
++  const CAEStreamInfo::DataType type = RawType(encoding);
++  if (type == CAEStreamInfo::STREAM_TYPE_NULL)
++    return false;
++
++  AEAudioFormat format;
++  format.m_dataFormat = AE_FMT_RAW;
++  format.m_sampleRate = sampleRate;
++  format.m_streamInfo.m_type = type;
++  format.m_streamInfo.m_sampleRate = sampleRate;
++  return m_target->SupportsRaw(format);
++}
++
++bool CWebAudioSink::SetFormat(const WebAudioFormat& format)
++{
++  Close();
++  Flush();
++  m_encoding = WebAudioEncoding::UNKNOWN;
++  m_rawRefused = false;
++  m_format = AEAudioFormat();
++  m_pcm = {};
++  m_frameBytes = 0;
++  m_wireFrameBytes = 0;
++
++  PcmLayout pcm;
++  if (!GetPcmLayout(format.encoding, format.bigEndian, pcm))
++  {
++    if (!SupportsPassthrough(format.encoding, format.sampleRate))
++      return false;
++    m_encoding = format.encoding;
++    return true;
++  }
++
++  CAEChannelInfo layout;
++  for (AEChannel channel : format.channels)
++    layout += channel;
++
++  AEAudioFormat engine;
++  engine.m_dataFormat = pcm.format;
++  engine.m_sampleRate = format.sampleRate;
++  engine.m_channelLayout = layout;
++  if (format.channels.empty() || !layout.IsLayoutValid() || !m_target->Open(engine))
++    return false;
++  if (m_paused)
++    m_target->Pause();
++
++  const auto channels = static_cast<unsigned int>(format.channels.size());
++  m_encoding = format.encoding;
++  m_format = engine;
++  m_pcm = pcm;
++  m_frameBytes = channels * pcm.engineBytes;
++  m_wireFrameBytes = channels * pcm.wireBytes;
++  return true;
++}
++
++void CWebAudioSink::Write(const uint8_t* data, size_t size)
++{
++  if (m_encoding == WebAudioEncoding::UNKNOWN)
++    return;
++
++  if (m_pendingOffset)
++  {
++    m_pending.erase(m_pending.begin(), m_pending.begin() + m_pendingOffset);
++    m_pendingOffset = 0;
++  }
++  if (IsPcm(m_encoding))
++    AppendPcm(m_pcm, data, size, m_pending);
++  else
++    m_pending.insert(m_pending.end(), data, data + size);
++  m_feedable = true;
++}
++
++void CWebAudioSink::Flush()
++{
++  if (m_target->IsOpen())
++    m_target->Flush();
++  m_pending.clear();
++  m_pendingOffset = 0;
++  m_packets.clear();
++  m_parser.Reset();
++  m_unaccounted = 0;
++  m_consumed = 0;
++  m_feedable = false;
++}
++
++void CWebAudioSink::SetPaused(bool paused)
++{
++  m_paused = paused;
++  if (!m_target->IsOpen())
++    return;
++
++  if (paused)
++    m_target->Pause();
++  else
++    m_target->Resume();
++}
++
++void CWebAudioSink::Close()
++{
++  m_target->Close();
++}
++
++bool CWebAudioSink::Feed()
++{
++  return IsPcm(m_encoding) ? FeedPcm() : FeedRaw();
++}
++
++bool CWebAudioSink::FeedPcm()
++{
++  if (!m_target->IsOpen())
++  {
++    m_pending.clear();
++    m_pendingOffset = 0;
++    m_feedable = false;
++    return false;
++  }
++
++  const size_t available = m_pending.size() - m_pendingOffset;
++  const unsigned int frames = available / m_frameBytes;
++  if (frames == 0)
++  {
++    m_feedable = false;
++    return false;
++  }
++
++  const unsigned int added = m_target->AddData(m_pending.data() + m_pendingOffset, frames);
++  const size_t fed = static_cast<size_t>(added) * m_frameBytes;
++  m_pendingOffset += fed;
++  m_consumed += static_cast<uint64_t>(added) * m_wireFrameBytes;
++  m_observer.OnWebAudioConsumed();
++
++  if (added == frames && available - fed < m_frameBytes)
++  {
++    m_feedable = false;
++    return false;
++  }
++  return true;
++}
++
++bool CWebAudioSink::FeedRaw()
++{
++  while (true)
++  {
++    while (!m_packets.empty())
++    {
++      if (!AddPacket(m_packets.front()))
++      {
++        if (m_target->IsOpen())
++          return true;
++        m_packets.clear();
++        m_feedable = false;
++        return false;
++      }
++      m_consumed += m_packets.front().bytes;
++      m_packets.pop_front();
++      m_observer.OnWebAudioConsumed();
++    }
++
++    if (!Unpack())
++    {
++      m_feedable = false;
++      return false;
++    }
++  }
++}
++
++bool CWebAudioSink::Unpack()
++{
++  unsigned int offset = m_pendingOffset;
++  const unsigned int size =
++      CAEPackIEC61937::Unpack(m_pending.data(), m_pending.size(), &offset, m_frame.data());
++  m_unaccounted += offset - m_pendingOffset;
++  m_pendingOffset = offset;
++  if (size == 0)
++    return false;
++
++  uint8_t* data = m_frame.data();
++  unsigned int left = size;
++  while (left)
++  {
++    unsigned int parsed = m_parsedCapacity;
++    const int used = m_parser.AddData(data, left, &m_parsed, &parsed);
++    m_parsedCapacity = std::max(m_parsedCapacity, parsed);
++    data += used;
++    left -= used;
++
++    if (parsed)
++    {
++      m_packets.push_back({std::vector<uint8_t>(m_parsed, m_parsed + parsed),
++                           m_parser.GetStreamInfo(), m_parser.GetSampleRate(),
++                           m_parser.GetChannels(), m_unaccounted});
++      m_unaccounted = 0;
++    }
++    else if (used == 0)
++    {
++      break;
++    }
++  }
++  return true;
++}
++
++bool CWebAudioSink::AddPacket(const Packet& packet)
++{
++  if (!m_target->IsOpen() || !(m_format.m_streamInfo == packet.info) ||
++      m_format.m_sampleRate != packet.sampleRate ||
++      m_format.m_channelLayout.Count() != packet.channels)
++  {
++    Close();
++
++    m_format = AEAudioFormat();
++    m_format.m_dataFormat = AE_FMT_RAW;
++    m_format.m_streamInfo = packet.info;
++    m_format.m_sampleRate = packet.sampleRate;
++    m_format.m_frameSize = 1;
++    for (unsigned int i = 0; i < packet.channels; ++i)
++      m_format.m_channelLayout += AE_CH_RAW;
++
++    if (!m_target->Open(m_format))
++    {
++      // the engine takes a passthrough stream once no other stream plays
++      if (!std::exchange(m_rawRefused, true))
++        CLog::Log(LOGERROR, "CWebAudioSink::{}: cannot open a passthrough stream", __FUNCTION__);
++      return false;
++    }
++    if (m_paused)
++      m_target->Pause();
++  }
++
++  return m_target->AddData(packet.data.data(), packet.data.size()) > 0;
++}
+--- /dev/null
++++ b/xbmc/cores/WebPlayer/WebAudioSink.h
+@@ -0,0 +1,212 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "cores/AudioEngine/Interfaces/AE.h"
++#include "cores/AudioEngine/Utils/AEAudioFormat.h"
++#include "cores/AudioEngine/Utils/AEStreamInfo.h"
++
++#include <cstddef>
++#include <cstdint>
++#include <deque>
++#include <memory>
++#include <vector>
++
++namespace KODI
++{
++namespace WEB
++{
++
++enum class WebAudioEncoding
++{
++  UNKNOWN,
++  U8,
++  S16,
++  //! 24 bits in 3 bytes
++  S24,
++  //! 24 bits in the low 3 bytes of 32-bit words
++  S24_32,
++  S32,
++  F32,
++  F64,
++  AC3,
++  EAC3,
++  DTS,
++};
++
++/*!
++ * \brief The audio a web audio sink is about to send; the compressed encodings
++ * arrive as IEC 61937 bursts and take their channels from the stream
++ */
++struct WebAudioFormat
++{
++  WebAudioEncoding encoding{WebAudioEncoding::UNKNOWN};
++  bool bigEndian{false};
++  unsigned int sampleRate{0};
++  std::vector<AEChannel> channels;
++};
++
++/*!
++ * \brief How a PCM encoding of web audio reaches the audio engine
++ */
++struct PcmLayout
++{
++  AEDataFormat format;
++  unsigned int wireBytes;
++  unsigned int engineBytes;
++  bool bigEndian;
++  bool repack;
++};
++
++/*!
++ * \brief What a web audio sink plays through
++ */
++class IWebAudioTarget
++{
++public:
++  virtual ~IWebAudioTarget() = default;
++
++  virtual bool SupportsRaw(AEAudioFormat& format) = 0;
++  virtual bool Open(AEAudioFormat& format) = 0;
++  virtual void Close() = 0;
++  virtual bool IsOpen() const = 0;
++
++  /*!
++   * \brief Play frames of the open format; returns how many were taken
++   */
++  virtual unsigned int AddData(const uint8_t* data, unsigned int frames) = 0;
++  virtual void Pause() = 0;
++  virtual void Resume() = 0;
++  virtual void Flush() = 0;
++  virtual double GetDelay() = 0;
++};
++
++/*!
++ * \brief Plays through a stream of Kodi's audio engine
++ */
++class CWebAudioEngineTarget : public IWebAudioTarget
++{
++public:
++  ~CWebAudioEngineTarget() override;
++
++  // implementation of IWebAudioTarget
++  bool SupportsRaw(AEAudioFormat& format) override;
++  bool Open(AEAudioFormat& format) override;
++  void Close() override;
++  bool IsOpen() const override { return m_stream != nullptr; }
++  unsigned int AddData(const uint8_t* data, unsigned int frames) override;
++  void Pause() override;
++  void Resume() override;
++  void Flush() override;
++  double GetDelay() override;
++
++private:
++  IAE::StreamPtr m_stream;
++};
++
++class IWebAudioSinkObserver
++{
++public:
++  virtual ~IWebAudioSinkObserver() = default;
++
++  /*!
++   * \brief The sink has handed more of its audio to the target
++   */
++  virtual void OnWebAudioConsumed() = 0;
++};
++
++/*!
++ * \brief One audio sink of the web engine: takes the audio in the encoding
++ * the engine sends and plays it through its target. Not thread safe.
++ */
++class CWebAudioSink
++{
++public:
++  CWebAudioSink(std::unique_ptr<IWebAudioTarget> target, IWebAudioSinkObserver& observer);
++  ~CWebAudioSink();
++
++  /*!
++   * \brief Whether the target takes the samples of a PCM encoding as sent
++   */
++  static bool IsDirect(WebAudioEncoding encoding, bool bigEndian);
++
++  bool SupportsPassthrough(WebAudioEncoding encoding, unsigned int sampleRate);
++
++  /*!
++   * \brief Drop the audio taken so far and play format from now on; false
++   * when it cannot be played, which leaves the sink without a format
++   */
++  bool SetFormat(const WebAudioFormat& format);
++
++  /*!
++   * \brief Take audio of the format set; dropped while the sink has none
++   */
++  void Write(const uint8_t* data, size_t size);
++
++  /*!
++   * \brief Hand audio written so far to the target; true while more of it
++   * waits for the target
++   */
++  bool Feed();
++  void Flush();
++  void SetPaused(bool paused);
++  void Close();
++
++  bool IsFeedable() const { return m_feedable; }
++  bool IsPaused() const { return m_paused; }
++  bool IsPlaying() const { return m_target->IsOpen() && !m_paused; }
++
++  /*!
++   * \brief The bytes, as written, handed to the target since the last format
++   * or flush
++   */
++  uint64_t GetConsumed() const { return m_consumed; }
++  double GetDelay() const { return m_target->IsOpen() ? m_target->GetDelay() : 0.0; }
++
++private:
++  struct Packet
++  {
++    std::vector<uint8_t> data;
++    CAEStreamInfo info;
++    unsigned int sampleRate;
++    unsigned int channels;
++    uint64_t bytes;
++  };
++
++  bool FeedPcm();
++  bool FeedRaw();
++  bool Unpack();
++  bool AddPacket(const Packet& packet);
++
++  const std::unique_ptr<IWebAudioTarget> m_target;
++  IWebAudioSinkObserver& m_observer;
++
++  AEAudioFormat m_format;
++  WebAudioEncoding m_encoding{WebAudioEncoding::UNKNOWN};
++  PcmLayout m_pcm{};
++  unsigned int m_frameBytes{0};
++  unsigned int m_wireFrameBytes{0};
++  bool m_paused{false};
++  bool m_feedable{false};
++  bool m_rawRefused{false};
++  uint64_t m_consumed{0};
++
++  std::vector<uint8_t> m_pending;
++  size_t m_pendingOffset{0};
++
++  CAEStreamParser m_parser;
++  std::vector<uint8_t> m_frame;
++  uint8_t* m_parsed{nullptr};
++  unsigned int m_parsedCapacity{0};
++  uint64_t m_unaccounted{0};
++  std::deque<Packet> m_packets;
++};
++
++} // namespace WEB
++} // namespace KODI
+--- a/xbmc/cores/WebPlayer/test/CMakeLists.txt
++++ b/xbmc/cores/WebPlayer/test/CMakeLists.txt
+@@ -1,4 +1,5 @@
+-set(SOURCES TestWebClientManager.cpp
++set(SOURCES TestWebAudioSink.cpp
++            TestWebClientManager.cpp
+             TestWebPlayerDefs.cpp)
+ set(HEADERS)
+ 
+--- /dev/null
++++ b/xbmc/cores/WebPlayer/test/TestWebAudioSink.cpp
+@@ -0,0 +1,347 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "cores/AudioEngine/Utils/AEUtil.h"
++#include "cores/WebPlayer/WebAudioSink.h"
++
++#include <algorithm>
++#include <bit>
++#include <cstdint>
++#include <cstring>
++#include <limits>
++#include <memory>
++#include <vector>
++
++#include <gtest/gtest.h>
++
++using namespace KODI::WEB;
++
++namespace
++{
++
++constexpr bool NATIVE_BIG_ENDIAN = std::endian::native == std::endian::big;
++
++struct TargetState
++{
++  bool opens{true};
++  bool raw{false};
++  bool open{false};
++  bool paused{false};
++  unsigned int space{std::numeric_limits<unsigned int>::max()};
++  int flushes{0};
++  int openCalls{0};
++  AEAudioFormat format;
++  AEAudioFormat rawAsked;
++  std::vector<uint8_t> data;
++};
++
++class CTarget : public IWebAudioTarget
++{
++public:
++  explicit CTarget(TargetState& state) : m_state(state) {}
++
++  bool SupportsRaw(AEAudioFormat& format) override
++  {
++    m_state.rawAsked = format;
++    return m_state.raw;
++  }
++  bool Open(AEAudioFormat& format) override
++  {
++    ++m_state.openCalls;
++    m_state.format = format;
++    m_state.open = m_state.opens;
++    m_state.paused = false;
++    return m_state.open;
++  }
++  void Close() override { m_state.open = false; }
++  bool IsOpen() const override { return m_state.open; }
++  unsigned int AddData(const uint8_t* data, unsigned int frames) override
++  {
++    const unsigned int taken = std::min(frames, m_state.space);
++    const size_t bytes = static_cast<size_t>(taken) * m_state.format.m_channelLayout.Count() *
++                         (CAEUtil::DataFormatToBits(m_state.format.m_dataFormat) / 8);
++    m_state.data.insert(m_state.data.end(), data, data + bytes);
++    return taken;
++  }
++  void Pause() override { m_state.paused = true; }
++  void Resume() override { m_state.paused = false; }
++  void Flush() override { ++m_state.flushes; }
++  double GetDelay() override { return 0.25; }
++
++private:
++  TargetState& m_state;
++};
++
++std::vector<uint8_t> MakeEac3Burst()
++{
++  std::vector<uint8_t> frame(520, 0);
++  frame[0] = 0x0b;
++  frame[1] = 0x77;
++  frame[2] = 0x40;
++  frame[3] = 0xff;
++  frame[4] = 0x24;
++  frame[5] = 0x80;
++  std::vector<uint8_t> packet(MAX_IEC61937_PACKET, 0);
++  CAEPackIEC61937::PackEAC3(frame.data(), frame.size(), packet.data());
++  packet.resize(IEC61937_DATA_OFFSET + frame.size());
++  return packet;
++}
++
++class TestWebAudioSink : public testing::Test, public IWebAudioSinkObserver
++{
++protected:
++  void OnWebAudioConsumed() override { ++m_consumed; }
++
++  static WebAudioFormat Stereo(WebAudioEncoding encoding, bool bigEndian)
++  {
++    WebAudioFormat format;
++    format.encoding = encoding;
++    format.bigEndian = bigEndian;
++    format.sampleRate = 48000;
++    format.channels = {AE_CH_FL, AE_CH_FR};
++    return format;
++  }
++
++  TargetState m_target;
++  int m_consumed{0};
++  CWebAudioSink m_sink{std::make_unique<CTarget>(m_target), *this};
++};
++
++TEST_F(TestWebAudioSink, DirectEncodingsAreThoseInNativeOrder)
++{
++  EXPECT_TRUE(CWebAudioSink::IsDirect(WebAudioEncoding::U8, false));
++  EXPECT_TRUE(CWebAudioSink::IsDirect(WebAudioEncoding::S16, NATIVE_BIG_ENDIAN));
++  EXPECT_FALSE(CWebAudioSink::IsDirect(WebAudioEncoding::S16, !NATIVE_BIG_ENDIAN));
++  EXPECT_TRUE(CWebAudioSink::IsDirect(WebAudioEncoding::F32, NATIVE_BIG_ENDIAN));
++  EXPECT_FALSE(CWebAudioSink::IsDirect(WebAudioEncoding::S24, NATIVE_BIG_ENDIAN));
++  EXPECT_FALSE(CWebAudioSink::IsDirect(WebAudioEncoding::S24_32, NATIVE_BIG_ENDIAN));
++  EXPECT_FALSE(CWebAudioSink::IsDirect(WebAudioEncoding::AC3, false));
++}
++
++TEST_F(TestWebAudioSink, PcmFormatOpensTheTarget)
++{
++  EXPECT_TRUE(m_sink.SetFormat(Stereo(WebAudioEncoding::S16, NATIVE_BIG_ENDIAN)));
++
++  EXPECT_TRUE(m_target.open);
++  EXPECT_EQ(m_target.format.m_dataFormat, AE_FMT_S16NE);
++  EXPECT_EQ(m_target.format.m_sampleRate, 48000u);
++  ASSERT_EQ(m_target.format.m_channelLayout.Count(), 2u);
++  EXPECT_EQ(m_target.format.m_channelLayout[0], AE_CH_FL);
++  EXPECT_EQ(m_target.format.m_channelLayout[1], AE_CH_FR);
++  EXPECT_TRUE(m_sink.IsPlaying());
++  EXPECT_DOUBLE_EQ(m_sink.GetDelay(), 0.25);
++}
++
++TEST_F(TestWebAudioSink, FormatIsRefusedWithoutChannelsOrTarget)
++{
++  WebAudioFormat format = Stereo(WebAudioEncoding::S16, NATIVE_BIG_ENDIAN);
++  format.channels.clear();
++  EXPECT_FALSE(m_sink.SetFormat(format));
++  EXPECT_FALSE(m_target.open);
++
++  m_target.opens = false;
++  EXPECT_FALSE(m_sink.SetFormat(Stereo(WebAudioEncoding::S16, NATIVE_BIG_ENDIAN)));
++  EXPECT_FALSE(m_sink.IsPlaying());
++  EXPECT_DOUBLE_EQ(m_sink.GetDelay(), 0.0);
++
++  EXPECT_FALSE(m_sink.SetFormat(Stereo(WebAudioEncoding::UNKNOWN, false)));
++}
++
++TEST_F(TestWebAudioSink, FormatSetWhilePausedOpensPaused)
++{
++  m_sink.SetPaused(true);
++  EXPECT_TRUE(m_sink.SetFormat(Stereo(WebAudioEncoding::S16, NATIVE_BIG_ENDIAN)));
++
++  EXPECT_TRUE(m_target.paused);
++  EXPECT_FALSE(m_sink.IsPlaying());
++
++  m_sink.SetPaused(false);
++  EXPECT_FALSE(m_target.paused);
++  EXPECT_TRUE(m_sink.IsPlaying());
++}
++
++TEST_F(TestWebAudioSink, NativeSamplesPassUnchanged)
++{
++  ASSERT_TRUE(m_sink.SetFormat(Stereo(WebAudioEncoding::S16, NATIVE_BIG_ENDIAN)));
++  const std::vector<uint8_t> frames{1, 2, 3, 4, 5, 6, 7, 8};
++
++  m_sink.Write(frames.data(), frames.size());
++  EXPECT_TRUE(m_sink.IsFeedable());
++  EXPECT_FALSE(m_sink.Feed());
++
++  EXPECT_EQ(m_target.data, frames);
++  EXPECT_EQ(m_sink.GetConsumed(), 8u);
++  EXPECT_EQ(m_consumed, 1);
++  EXPECT_FALSE(m_sink.IsFeedable());
++}
++
++TEST_F(TestWebAudioSink, SwappedSamplesAreReordered)
++{
++  ASSERT_TRUE(m_sink.SetFormat(Stereo(WebAudioEncoding::S16, !NATIVE_BIG_ENDIAN)));
++  const std::vector<uint8_t> frames{1, 2, 3, 4};
++
++  m_sink.Write(frames.data(), frames.size());
++  EXPECT_FALSE(m_sink.Feed());
++
++  EXPECT_EQ(m_target.data, (std::vector<uint8_t>{2, 1, 4, 3}));
++  EXPECT_EQ(m_sink.GetConsumed(), 4u);
++}
++
++TEST_F(TestWebAudioSink, PackedSamplesOf24BitsFillTheTopOfWords)
++{
++  ASSERT_TRUE(m_sink.SetFormat(Stereo(WebAudioEncoding::S24, false)));
++  EXPECT_EQ(m_target.format.m_dataFormat, AE_FMT_S24NE4MSB);
++  const std::vector<uint8_t> frame{0x11, 0x22, 0x33, 0xaa, 0xbb, 0xcc};
++
++  m_sink.Write(frame.data(), frame.size());
++  EXPECT_FALSE(m_sink.Feed());
++
++  ASSERT_EQ(m_target.data.size(), 8u);
++  int32_t samples[2];
++  memcpy(samples, m_target.data.data(), sizeof(samples));
++  EXPECT_EQ(static_cast<uint32_t>(samples[0]), 0x33221100u);
++  EXPECT_EQ(static_cast<uint32_t>(samples[1]), 0xccbbaa00u);
++  EXPECT_EQ(m_sink.GetConsumed(), 6u);
++}
++
++TEST_F(TestWebAudioSink, PaddedSamplesOf24BitsFillTheTopOfWords)
++{
++  ASSERT_TRUE(m_sink.SetFormat(Stereo(WebAudioEncoding::S24_32, true)));
++  const std::vector<uint8_t> frame{0x00, 0x11, 0x22, 0x33, 0x00, 0xaa, 0xbb, 0xcc};
++
++  m_sink.Write(frame.data(), frame.size());
++  EXPECT_FALSE(m_sink.Feed());
++
++  ASSERT_EQ(m_target.data.size(), 8u);
++  int32_t samples[2];
++  memcpy(samples, m_target.data.data(), sizeof(samples));
++  EXPECT_EQ(static_cast<uint32_t>(samples[0]), 0x11223300u);
++  EXPECT_EQ(static_cast<uint32_t>(samples[1]), 0xaabbcc00u);
++  EXPECT_EQ(m_sink.GetConsumed(), 8u);
++}
++
++TEST_F(TestWebAudioSink, FullTargetLeavesTheRestToFeed)
++{
++  ASSERT_TRUE(m_sink.SetFormat(Stereo(WebAudioEncoding::S16, NATIVE_BIG_ENDIAN)));
++  const std::vector<uint8_t> frames{1, 2, 3, 4, 5, 6, 7, 8, 9};
++  m_target.space = 1;
++
++  m_sink.Write(frames.data(), frames.size());
++  EXPECT_TRUE(m_sink.Feed());
++  EXPECT_EQ(m_sink.GetConsumed(), 4u);
++  EXPECT_TRUE(m_sink.IsFeedable());
++
++  EXPECT_FALSE(m_sink.Feed());
++  EXPECT_EQ(m_sink.GetConsumed(), 8u);
++  EXPECT_EQ(m_target.data, (std::vector<uint8_t>{1, 2, 3, 4, 5, 6, 7, 8}));
++  EXPECT_EQ(m_consumed, 2);
++}
++
++TEST_F(TestWebAudioSink, FlushDropsWhatWaitsAndWhatWasCounted)
++{
++  ASSERT_TRUE(m_sink.SetFormat(Stereo(WebAudioEncoding::S16, NATIVE_BIG_ENDIAN)));
++  const std::vector<uint8_t> frames{1, 2, 3, 4, 5, 6, 7, 8};
++  m_target.space = 1;
++  m_sink.Write(frames.data(), frames.size());
++  EXPECT_TRUE(m_sink.Feed());
++
++  m_sink.Flush();
++
++  EXPECT_EQ(m_target.flushes, 1);
++  EXPECT_EQ(m_sink.GetConsumed(), 0u);
++  EXPECT_FALSE(m_sink.IsFeedable());
++  EXPECT_TRUE(m_target.open);
++}
++
++TEST_F(TestWebAudioSink, PassthroughAsksTheTargetForTheStreamType)
++{
++  m_target.raw = true;
++  EXPECT_TRUE(m_sink.SetFormat(Stereo(WebAudioEncoding::EAC3, false)));
++
++  EXPECT_EQ(m_target.rawAsked.m_dataFormat, AE_FMT_RAW);
++  EXPECT_EQ(m_target.rawAsked.m_streamInfo.m_type, CAEStreamInfo::STREAM_TYPE_EAC3);
++  EXPECT_EQ(m_target.rawAsked.m_streamInfo.m_sampleRate, 48000u);
++  EXPECT_FALSE(m_target.open);
++
++  m_target.raw = false;
++  EXPECT_FALSE(m_sink.SupportsPassthrough(WebAudioEncoding::AC3, 48000));
++  EXPECT_FALSE(m_sink.SupportsPassthrough(WebAudioEncoding::S16, 48000));
++}
++
++TEST_F(TestWebAudioSink, DataAfterARefusedFirstPcmFormatIsDropped)
++{
++  WebAudioFormat format = Stereo(WebAudioEncoding::S16, NATIVE_BIG_ENDIAN);
++  format.channels.clear();
++  ASSERT_FALSE(m_sink.SetFormat(format));
++  const std::vector<uint8_t> frames{1, 2, 3, 4};
++
++  m_sink.Write(frames.data(), frames.size());
++  EXPECT_FALSE(m_sink.Feed());
++
++  EXPECT_TRUE(m_target.data.empty());
++  EXPECT_EQ(m_sink.GetConsumed(), 0u);
++  EXPECT_FALSE(m_sink.IsFeedable());
++}
++
++TEST_F(TestWebAudioSink, ARefusedFormatEndsTheStreamAndDropsLaterData)
++{
++  ASSERT_TRUE(m_sink.SetFormat(Stereo(WebAudioEncoding::S16, NATIVE_BIG_ENDIAN)));
++  const std::vector<uint8_t> frames{1, 2, 3, 4};
++  m_sink.Write(frames.data(), frames.size());
++  EXPECT_FALSE(m_sink.Feed());
++  ASSERT_EQ(m_target.data, frames);
++  ASSERT_TRUE(m_target.open);
++
++  WebAudioFormat format = Stereo(WebAudioEncoding::S32, NATIVE_BIG_ENDIAN);
++  format.channels.clear();
++  EXPECT_FALSE(m_sink.SetFormat(format));
++  EXPECT_FALSE(m_target.open);
++  EXPECT_FALSE(m_sink.IsPlaying());
++
++  m_sink.Write(frames.data(), frames.size());
++  EXPECT_FALSE(m_sink.IsFeedable());
++  EXPECT_FALSE(m_sink.Feed());
++  EXPECT_EQ(m_target.data, frames);
++  EXPECT_FALSE(m_target.open);
++  EXPECT_EQ(m_sink.GetConsumed(), 0u);
++}
++
++TEST_F(TestWebAudioSink, DataAfterARefusedPassthroughFormatIsDropped)
++{
++  ASSERT_FALSE(m_sink.SetFormat(Stereo(WebAudioEncoding::AC3, false)));
++  const std::vector<uint8_t> burst(64, 0);
++
++  m_sink.Write(burst.data(), burst.size());
++  EXPECT_FALSE(m_sink.IsFeedable());
++  EXPECT_FALSE(m_sink.Feed());
++
++  EXPECT_FALSE(m_target.open);
++  EXPECT_TRUE(m_target.data.empty());
++  EXPECT_EQ(m_sink.GetConsumed(), 0u);
++}
++
++TEST_F(TestWebAudioSink, ARefusedRawStreamOpensOnceTheEngineTakesIt)
++{
++  m_target.raw = true;
++  m_target.opens = false;
++  ASSERT_TRUE(m_sink.SetFormat(Stereo(WebAudioEncoding::EAC3, false)));
++  const std::vector<uint8_t> burst = MakeEac3Burst();
++
++  m_sink.Write(burst.data(), burst.size());
++  EXPECT_FALSE(m_sink.Feed());
++  ASSERT_EQ(m_target.openCalls, 1);
++  ASSERT_FALSE(m_target.open);
++
++  m_target.opens = true;
++  m_sink.Write(burst.data(), burst.size());
++  m_sink.Feed();
++  EXPECT_TRUE(m_target.open);
++  EXPECT_FALSE(m_target.data.empty());
++}
++
++} // unnamed namespace
+--- a/xbmc/cores/WebPlayer/wayland/CMakeLists.txt
++++ b/xbmc/cores/WebPlayer/wayland/CMakeLists.txt
+@@ -1,9 +1,12 @@
+ if(TARGET ${APP_NAME_LC}::WaylandServer)
+-  set(SOURCES WebHostWayland.cpp
++  set(SOURCES WebAudioServer.cpp
++              WebHostWayland.cpp
+               WebVideoBuffer.cpp)
+ 
+-  set(HEADERS WebHostWayland.h
+-              WebVideoBuffer.h)
++  set(HEADERS WebAudioServer.h
++              WebHostWayland.h
++              WebVideoBuffer.h
++              kodi-web-audio.h)
+ 
+   include_directories(${CMAKE_BINARY_DIR}/${CORE_BUILD_DIR}/platform/linux/waylandhost)
+ 
+--- /dev/null
++++ b/xbmc/cores/WebPlayer/wayland/WebAudioServer.cpp
+@@ -0,0 +1,541 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "WebAudioServer.h"
++
++#include "kodi-web-audio.h"
++#include "utils/log.h"
++
++#include <algorithm>
++#include <cerrno>
++#include <cmath>
++#include <cstring>
++#include <ctime>
++#include <iterator>
++
++#include <poll.h>
++#include <sys/eventfd.h>
++#include <sys/mman.h>
++#include <sys/socket.h>
++#include <sys/stat.h>
++#include <sys/un.h>
++#include <unistd.h>
++
++using namespace KODI::WEB;
++
++namespace
++{
++
++int64_t MonotonicNs()
++{
++  timespec ts{};
++  clock_gettime(CLOCK_MONOTONIC, &ts);
++  return static_cast<int64_t>(ts.tv_sec) * 1000000000 + ts.tv_nsec;
++}
++
++void Signal(int fd)
++{
++  const uint64_t one = 1;
++  if (write(fd, &one, sizeof(one)) != sizeof(one))
++    CLog::Log(LOGERROR, "CWebAudioServer: eventfd write failed: {}", strerror(errno));
++}
++
++void Drain(int fd)
++{
++  uint64_t count;
++  if (read(fd, &count, sizeof(count)) < 0 && errno != EAGAIN)
++    CLog::Log(LOGERROR, "CWebAudioServer: eventfd read failed: {}", strerror(errno));
++}
++
++WebAudioEncoding EncodingOf(uint32_t encoding)
++{
++  switch (encoding)
++  {
++    case KODI_WEB_AUDIO_U8:
++      return WebAudioEncoding::U8;
++    case KODI_WEB_AUDIO_S16LE:
++    case KODI_WEB_AUDIO_S16BE:
++      return WebAudioEncoding::S16;
++    case KODI_WEB_AUDIO_S24LE:
++    case KODI_WEB_AUDIO_S24BE:
++      return WebAudioEncoding::S24;
++    case KODI_WEB_AUDIO_S24_32LE:
++    case KODI_WEB_AUDIO_S24_32BE:
++      return WebAudioEncoding::S24_32;
++    case KODI_WEB_AUDIO_S32LE:
++    case KODI_WEB_AUDIO_S32BE:
++      return WebAudioEncoding::S32;
++    case KODI_WEB_AUDIO_F32LE:
++    case KODI_WEB_AUDIO_F32BE:
++      return WebAudioEncoding::F32;
++    case KODI_WEB_AUDIO_F64LE:
++    case KODI_WEB_AUDIO_F64BE:
++      return WebAudioEncoding::F64;
++    case KODI_WEB_AUDIO_AC3:
++      return WebAudioEncoding::AC3;
++    case KODI_WEB_AUDIO_EAC3:
++      return WebAudioEncoding::EAC3;
++    case KODI_WEB_AUDIO_DTS:
++      return WebAudioEncoding::DTS;
++    default:
++      return WebAudioEncoding::UNKNOWN;
++  }
++}
++
++bool IsBigEndian(uint32_t encoding)
++{
++  switch (encoding)
++  {
++    case KODI_WEB_AUDIO_S16BE:
++    case KODI_WEB_AUDIO_S24BE:
++    case KODI_WEB_AUDIO_S24_32BE:
++    case KODI_WEB_AUDIO_S32BE:
++    case KODI_WEB_AUDIO_F32BE:
++    case KODI_WEB_AUDIO_F64BE:
++      return true;
++    default:
++      return false;
++  }
++}
++
++uint32_t PcmEncodings(uint32_t* encodings)
++{
++  constexpr uint32_t PREFERRED[] = {
++      KODI_WEB_AUDIO_F32LE, KODI_WEB_AUDIO_F32BE, KODI_WEB_AUDIO_F64LE,    KODI_WEB_AUDIO_F64BE,
++      KODI_WEB_AUDIO_S32LE, KODI_WEB_AUDIO_S32BE, KODI_WEB_AUDIO_S24_32LE, KODI_WEB_AUDIO_S24_32BE,
++      KODI_WEB_AUDIO_S24LE, KODI_WEB_AUDIO_S24BE, KODI_WEB_AUDIO_S16LE,    KODI_WEB_AUDIO_S16BE,
++      KODI_WEB_AUDIO_U8};
++  uint32_t count = 0;
++  for (bool direct : {true, false})
++  {
++    for (uint32_t encoding : PREFERRED)
++    {
++      if (CWebAudioSink::IsDirect(EncodingOf(encoding), IsBigEndian(encoding)) == direct &&
++          count < KODI_WEB_AUDIO_MAX_PCM)
++        encodings[count++] = encoding;
++    }
++  }
++  return count;
++}
++
++uint32_t PassthroughRates(CWebAudioSink& sink, uint32_t encoding)
++{
++  constexpr uint32_t RATES[] = KODI_WEB_AUDIO_RATES;
++  uint32_t rates = 0;
++  for (size_t i = 0; i < std::size(RATES); ++i)
++  {
++    if (sink.SupportsPassthrough(EncodingOf(encoding), RATES[i]))
++      rates |= 1u << i;
++  }
++  return rates;
++}
++
++AEChannel PositionToChannel(uint8_t position, unsigned int index)
++{
++  switch (position)
++  {
++    case KODI_WEB_AUDIO_POS_FL:
++      return AE_CH_FL;
++    case KODI_WEB_AUDIO_POS_FR:
++      return AE_CH_FR;
++    case KODI_WEB_AUDIO_POS_FC:
++      return AE_CH_FC;
++    case KODI_WEB_AUDIO_POS_LFE:
++      return AE_CH_LFE;
++    case KODI_WEB_AUDIO_POS_BL:
++      return AE_CH_BL;
++    case KODI_WEB_AUDIO_POS_BR:
++      return AE_CH_BR;
++    case KODI_WEB_AUDIO_POS_FLOC:
++      return AE_CH_FLOC;
++    case KODI_WEB_AUDIO_POS_FROC:
++      return AE_CH_FROC;
++    case KODI_WEB_AUDIO_POS_BC:
++      return AE_CH_BC;
++    case KODI_WEB_AUDIO_POS_SL:
++      return AE_CH_SL;
++    case KODI_WEB_AUDIO_POS_SR:
++      return AE_CH_SR;
++    case KODI_WEB_AUDIO_POS_TFL:
++      return AE_CH_TFL;
++    case KODI_WEB_AUDIO_POS_TFR:
++      return AE_CH_TFR;
++    case KODI_WEB_AUDIO_POS_TFC:
++      return AE_CH_TFC;
++    case KODI_WEB_AUDIO_POS_TC:
++      return AE_CH_TC;
++    case KODI_WEB_AUDIO_POS_TBL:
++      return AE_CH_TBL;
++    case KODI_WEB_AUDIO_POS_TBR:
++      return AE_CH_TBR;
++    case KODI_WEB_AUDIO_POS_TBC:
++      return AE_CH_TBC;
++    default:
++      return static_cast<AEChannel>(AE_CH_UNKNOWN1 + index);
++  }
++}
++
++} // unnamed namespace
++
++CWebAudioStream::CWebAudioStream(int fd)
++  : CThread("webaudio"),
++    m_fd(fd),
++    m_message(KODI_WEB_AUDIO_MAX_MESSAGE),
++    m_sink(std::make_unique<CWebAudioEngineTarget>(), *this)
++{
++}
++
++CWebAudioStream::~CWebAudioStream()
++{
++  Stop();
++  m_sink.Close();
++  if (m_shared)
++    munmap(m_shared, sizeof(*m_shared));
++  for (int fd : {m_fd, m_eventFd, m_stopFd})
++  {
++    if (fd >= 0)
++      close(fd);
++  }
++}
++
++void CWebAudioStream::Start()
++{
++  m_stopFd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
++  if (m_stopFd < 0)
++  {
++    CLog::Log(LOGERROR, "CWebAudioStream::{}: eventfd failed: {}", __FUNCTION__, strerror(errno));
++    m_done = true;
++    return;
++  }
++  Create();
++}
++
++void CWebAudioStream::Stop()
++{
++  if (m_stopFd < 0)
++    return;
++
++  m_bStop = true;
++  Signal(m_stopFd);
++  StopThread(true);
++}
++
++void CWebAudioStream::Process()
++{
++  if (!Handshake())
++  {
++    m_done = true;
++    return;
++  }
++
++  while (!m_bStop)
++  {
++    ApplyControl();
++    if (m_sink.IsFeedable() && !m_sink.IsPaused() && m_sink.Feed())
++      continue;
++
++    // nothing more is read while data waits, so a full engine holds the sink back
++    const short read = m_sink.IsFeedable() ? 0 : POLLIN;
++    pollfd fds[3] = {{m_stopFd, POLLIN, 0}, {m_eventFd, POLLIN, 0}, {m_fd, read, 0}};
++    if (poll(fds, 3, -1) < 0)
++    {
++      if (errno == EINTR)
++        continue;
++      CLog::Log(LOGERROR, "CWebAudioStream::{}: poll failed: {}", __FUNCTION__, strerror(errno));
++      break;
++    }
++
++    if (fds[0].revents)
++      break;
++    if (fds[1].revents)
++      Drain(m_eventFd);
++    if ((fds[2].revents & POLLIN) && !ReceiveMessage())
++      break;
++    if (!(fds[2].revents & POLLIN) && (fds[2].revents & (POLLHUP | POLLERR)))
++      break;
++  }
++
++  m_sink.Close();
++  m_done = true;
++}
++
++bool CWebAudioStream::Handshake()
++{
++  kodi_web_audio_hello hello{};
++  if (recv(m_fd, &hello, sizeof(hello), 0) != sizeof(hello) || hello.type != KODI_WEB_AUDIO_HELLO ||
++      hello.version != KODI_WEB_AUDIO_VERSION)
++  {
++    CLog::Log(LOGERROR, "CWebAudioStream::{}: the sink speaks another protocol", __FUNCTION__);
++    return false;
++  }
++
++  const int shm = memfd_create("kodi-web-audio", MFD_CLOEXEC);
++  m_eventFd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
++  if (shm < 0 || m_eventFd < 0 || ftruncate(shm, sizeof(kodi_web_audio_shared)) < 0)
++  {
++    CLog::Log(LOGERROR, "CWebAudioStream::{}: cannot set up the shared state: {}", __FUNCTION__,
++              strerror(errno));
++    if (shm >= 0)
++      close(shm);
++    return false;
++  }
++
++  void* shared =
++      mmap(nullptr, sizeof(kodi_web_audio_shared), PROT_READ | PROT_WRITE, MAP_SHARED, shm, 0);
++  if (shared == MAP_FAILED)
++  {
++    CLog::Log(LOGERROR, "CWebAudioStream::{}: mmap failed: {}", __FUNCTION__, strerror(errno));
++    close(shm);
++    return false;
++  }
++  m_shared = static_cast<kodi_web_audio_shared*>(shared);
++
++  kodi_web_audio_hello_reply reply{};
++  reply.type = KODI_WEB_AUDIO_HELLO_REPLY;
++  reply.version = KODI_WEB_AUDIO_VERSION;
++  reply.pcm_count = PcmEncodings(reply.pcm);
++  reply.passthrough[KODI_WEB_AUDIO_PT_AC3] = PassthroughRates(m_sink, KODI_WEB_AUDIO_AC3);
++  reply.passthrough[KODI_WEB_AUDIO_PT_EAC3] = PassthroughRates(m_sink, KODI_WEB_AUDIO_EAC3);
++  reply.passthrough[KODI_WEB_AUDIO_PT_DTS] = PassthroughRates(m_sink, KODI_WEB_AUDIO_DTS);
++  reply.max_channels = KODI_WEB_AUDIO_MAX_CHANNELS;
++
++  const int fds[2] = {shm, m_eventFd};
++  char control[CMSG_SPACE(sizeof(fds))] = {};
++  iovec iov{&reply, sizeof(reply)};
++  msghdr msg{};
++  msg.msg_iov = &iov;
++  msg.msg_iovlen = 1;
++  msg.msg_control = control;
++  msg.msg_controllen = sizeof(control);
++  cmsghdr* cmsg = CMSG_FIRSTHDR(&msg);
++  cmsg->cmsg_level = SOL_SOCKET;
++  cmsg->cmsg_type = SCM_RIGHTS;
++  cmsg->cmsg_len = CMSG_LEN(sizeof(fds));
++  memcpy(CMSG_DATA(cmsg), fds, sizeof(fds));
++
++  const bool sent = sendmsg(m_fd, &msg, MSG_NOSIGNAL) == sizeof(reply);
++  close(shm);
++  if (!sent)
++  {
++    CLog::Log(LOGERROR, "CWebAudioStream::{}: cannot answer the sink: {}", __FUNCTION__,
++              strerror(errno));
++    return false;
++  }
++
++  CLog::Log(LOGINFO,
++            "CWebAudioStream::{}: web audio connected, passthrough rates AC3 0x{:x}, E-AC3 0x{:x}, "
++            "DTS 0x{:x}",
++            __FUNCTION__, reply.passthrough[KODI_WEB_AUDIO_PT_AC3],
++            reply.passthrough[KODI_WEB_AUDIO_PT_EAC3], reply.passthrough[KODI_WEB_AUDIO_PT_DTS]);
++  return true;
++}
++
++bool CWebAudioStream::ReceiveMessage()
++{
++  const ssize_t size = recv(m_fd, m_message.data(), m_message.size(), 0);
++  if (size < 0 && errno == EINTR)
++    return true;
++  if (size < static_cast<ssize_t>(sizeof(uint32_t)))
++    return false;
++
++  uint32_t type;
++  memcpy(&type, m_message.data(), sizeof(type));
++  if (type == KODI_WEB_AUDIO_FORMAT && size == sizeof(kodi_web_audio_format))
++  {
++    kodi_web_audio_format format;
++    memcpy(&format, m_message.data(), sizeof(format));
++
++    kodi_web_audio_format_reply reply{};
++    reply.type = KODI_WEB_AUDIO_FORMAT_REPLY;
++    reply.accepted = HandleFormat(format) ? 1 : 0;
++    return send(m_fd, &reply, sizeof(reply), MSG_NOSIGNAL) == sizeof(reply);
++  }
++
++  if (type == KODI_WEB_AUDIO_DATA && size >= static_cast<ssize_t>(sizeof(kodi_web_audio_data)))
++  {
++    kodi_web_audio_data header;
++    memcpy(&header, m_message.data(), sizeof(header));
++    HandleData(header.generation, m_message.data() + sizeof(header), size - sizeof(header));
++    return true;
++  }
++
++  CLog::Log(LOGWARNING, "CWebAudioStream::{}: ignoring message {} of {} bytes", __FUNCTION__, type,
++            size);
++  return true;
++}
++
++bool CWebAudioStream::HandleFormat(const kodi_web_audio_format& format)
++{
++  WebAudioFormat audio;
++  audio.encoding = EncodingOf(format.encoding);
++  audio.bigEndian = IsBigEndian(format.encoding);
++  audio.sampleRate = format.rate;
++  if (format.channels <= KODI_WEB_AUDIO_MAX_CHANNELS)
++  {
++    for (unsigned int i = 0; i < format.channels; ++i)
++      audio.channels.push_back(PositionToChannel(format.positions[i], i));
++  }
++
++  m_generation = format.generation;
++  const bool accepted = m_sink.SetFormat(audio);
++  CLog::Log(LOGINFO, "CWebAudioStream::{}: encoding {}, {} Hz, {} channels: {}", __FUNCTION__,
++            format.encoding, format.rate, format.channels, accepted ? "playing" : "refused");
++  Publish();
++  return accepted;
++}
++
++void CWebAudioStream::HandleData(uint32_t generation, const uint8_t* data, size_t size)
++{
++  // the sink raises the generation in the page before it sends data of it
++  if (generation != m_generation)
++    ApplyControl();
++  if (generation != m_generation || size == 0)
++    return;
++
++  m_sink.Write(data, size);
++}
++
++void CWebAudioStream::ApplyControl()
++{
++  const uint32_t generation =
++      std::atomic_ref<uint32_t>(m_shared->generation).load(std::memory_order_acquire);
++  const bool paused = std::atomic_ref<uint32_t>(m_shared->paused).load(std::memory_order_acquire);
++  bool changed = false;
++
++  if (generation != m_generation)
++  {
++    m_sink.Flush();
++    m_generation = generation;
++    changed = true;
++  }
++
++  if (paused != m_sink.IsPaused())
++  {
++    m_sink.SetPaused(paused);
++    changed = true;
++  }
++
++  if (changed)
++    Publish();
++}
++
++void CWebAudioStream::OnWebAudioConsumed()
++{
++  Publish();
++}
++
++void CWebAudioStream::Publish()
++{
++  std::atomic_ref<uint32_t> sequence(m_shared->sequence);
++  const uint32_t current = sequence.load(std::memory_order_relaxed);
++
++  sequence.store(current + 1, std::memory_order_relaxed);
++  std::atomic_thread_fence(std::memory_order_release);
++  m_shared->applied_generation = m_generation;
++  m_shared->consumed = m_sink.GetConsumed();
++  m_shared->delay_ns = std::llround(m_sink.GetDelay() * 1e9);
++  m_shared->stamp_ns = MonotonicNs();
++  m_shared->playing = m_sink.IsPlaying() ? 1 : 0;
++  sequence.store(current + 2, std::memory_order_release);
++}
++
++CWebAudioServer::CWebAudioServer() : CThread("webaudioserver")
++{
++}
++
++CWebAudioServer::~CWebAudioServer()
++{
++  Stop();
++}
++
++bool CWebAudioServer::Start(const std::string& path)
++{
++  sockaddr_un addr{};
++  if (path.size() >= sizeof(addr.sun_path))
++  {
++    CLog::Log(LOGERROR, "CWebAudioServer::{}: socket path {} is too long", __FUNCTION__, path);
++    return false;
++  }
++  addr.sun_family = AF_UNIX;
++  memcpy(addr.sun_path, path.c_str(), path.size());
++
++  m_listenFd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
++  m_stopFd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
++  unlink(path.c_str());
++  if (m_listenFd < 0 || m_stopFd < 0 ||
++      bind(m_listenFd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0 ||
++      chmod(path.c_str(), S_IRUSR | S_IWUSR) < 0 || listen(m_listenFd, SOMAXCONN) < 0)
++  {
++    CLog::Log(LOGERROR, "CWebAudioServer::{}: cannot serve {}: {}", __FUNCTION__, path,
++              strerror(errno));
++    for (int* fd : {&m_listenFd, &m_stopFd})
++    {
++      if (*fd >= 0)
++        close(*fd);
++      *fd = -1;
++    }
++    return false;
++  }
++
++  m_path = path;
++  Create();
++  CLog::Log(LOGINFO, "CWebAudioServer::{}: web audio at {}", __FUNCTION__, path);
++  return true;
++}
++
++void CWebAudioServer::Stop()
++{
++  if (m_listenFd < 0)
++    return;
++
++  m_bStop = true;
++  Signal(m_stopFd);
++  StopThread(true);
++  m_streams.clear();
++
++  close(m_listenFd);
++  close(m_stopFd);
++  m_listenFd = -1;
++  m_stopFd = -1;
++  unlink(m_path.c_str());
++}
++
++void CWebAudioServer::Process()
++{
++  while (!m_bStop)
++  {
++    pollfd fds[2] = {{m_stopFd, POLLIN, 0}, {m_listenFd, POLLIN, 0}};
++    if (poll(fds, 2, -1) < 0)
++    {
++      if (errno == EINTR)
++        continue;
++      CLog::Log(LOGERROR, "CWebAudioServer::{}: poll failed: {}", __FUNCTION__, strerror(errno));
++      return;
++    }
++
++    if (fds[0].revents)
++      return;
++    if (fds[1].revents)
++      Accept();
++  }
++}
++
++void CWebAudioServer::Accept()
++{
++  const int fd = accept4(m_listenFd, nullptr, nullptr, SOCK_CLOEXEC);
++  if (fd < 0)
++  {
++    CLog::Log(LOGERROR, "CWebAudioServer::{}: accept failed: {}", __FUNCTION__, strerror(errno));
++    return;
++  }
++
++  std::erase_if(m_streams, [](const auto& stream) { return stream->IsDone(); });
++  auto stream = std::make_unique<CWebAudioStream>(fd);
++  stream->Start();
++  m_streams.push_back(std::move(stream));
++}
+--- /dev/null
++++ b/xbmc/cores/WebPlayer/wayland/WebAudioServer.h
+@@ -0,0 +1,89 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++#include "cores/WebPlayer/WebAudioSink.h"
++#include "threads/Thread.h"
++
++#include <atomic>
++#include <cstdint>
++#include <memory>
++#include <string>
++#include <vector>
++
++struct kodi_web_audio_format;
++struct kodi_web_audio_shared;
++
++namespace KODI
++{
++namespace WEB
++{
++
++/*!
++ * \brief The connection of one audio sink of the web client, played as a
++ * stream of Kodi's audio engine. Runs a thread of its own for the connection.
++ */
++class CWebAudioStream : private CThread, private IWebAudioSinkObserver
++{
++public:
++  explicit CWebAudioStream(int fd);
++  ~CWebAudioStream() override;
++
++  void Start();
++  void Stop();
++  bool IsDone() const { return m_done; }
++
++private:
++  void Process() override;
++  bool Handshake();
++  bool ReceiveMessage();
++  bool HandleFormat(const kodi_web_audio_format& format);
++  void HandleData(uint32_t generation, const uint8_t* data, size_t size);
++  void ApplyControl();
++  void Publish();
++
++  // implementation of IWebAudioSinkObserver
++  void OnWebAudioConsumed() override;
++
++  int m_fd;
++  int m_eventFd{-1};
++  int m_stopFd{-1};
++  kodi_web_audio_shared* m_shared{nullptr};
++  std::atomic<bool> m_done{false};
++  std::vector<uint8_t> m_message;
++  uint32_t m_generation{0};
++  CWebAudioSink m_sink;
++};
++
++/*!
++ * \brief Serves the socket the web client's audio sinks connect to, so the
++ * audio of web pages plays through Kodi's audio engine
++ */
++class CWebAudioServer : private CThread
++{
++public:
++  CWebAudioServer();
++  ~CWebAudioServer() override;
++
++  bool Start(const std::string& path);
++  void Stop();
++  const std::string& GetPath() const { return m_path; }
++
++private:
++  void Process() override;
++  void Accept();
++
++  std::string m_path;
++  int m_listenFd{-1};
++  int m_stopFd{-1};
++  std::vector<std::unique_ptr<CWebAudioStream>> m_streams;
++};
++
++} // namespace WEB
++} // namespace KODI
+--- a/xbmc/cores/WebPlayer/wayland/WebHostWayland.cpp
++++ b/xbmc/cores/WebPlayer/wayland/WebHostWayland.cpp
+@@ -9,9 +9,11 @@
+ #include "WebHostWayland.h"
+ 
+ #include "ServiceBroker.h"
++#include "WebAudioServer.h"
+ #include "WebVideoBuffer.h"
+ #include "filesystem/Directory.h"
+ #include "filesystem/SpecialProtocol.h"
++#include "kodi-web-audio.h"
+ #include "settings/Settings.h"
+ #include "settings/SettingsComponent.h"
+ #include "utils/StringUtils.h"
+@@ -50,6 +52,7 @@ using namespace KODI::WAYLANDHOST;
+ namespace
+ {
+ 
++constexpr const char* AUDIO_SOCKET = "special://temp/webaudio.sock";
+ constexpr const char* CACHE_TEMP = "special://temp/webcache";
+ constexpr const char* CACHE_KEPT = "special://profile/webcache";
+ 
+@@ -155,6 +158,10 @@ bool CWebHostWayland::Start(IWebHostObse
+     m_host.reset();
+     return false;
+   }
++
++  m_audio = std::make_unique<CWebAudioServer>();
++  if (!m_audio->Start(CSpecialProtocol::TranslatePath(AUDIO_SOCKET)))
++    m_audio.reset();
+   return true;
+ }
+ 
+@@ -165,6 +172,7 @@ void CWebHostWayland::Stop()
+ 
+   m_host->Stop();
+   m_host.reset();
++  m_audio.reset();
+   m_views.clear();
+   m_surfaces.clear();
+ }
+@@ -199,6 +207,9 @@ void CWebHostWayland::StartEngine(const
+       {"XDG_DATA_HOME", CSpecialProtocol::TranslatePath("special://profile/webdata")},
+       {"XDG_CACHE_HOME", CSpecialProtocol::TranslatePath(diskCache ? CACHE_KEPT : CACHE_TEMP)},
+       {"KODI_WEBVIEW_DISK_CACHE", diskCache ? "1" : "0"}};
++  // the client's audio sinks play through Kodi's audio engine
++  if (m_audio)
++    env.emplace(KODI_WEB_AUDIO_ENV, m_audio->GetPath());
+   // pages decrypt with the CDM that inputstream.adaptive installed
+   if (!cdmDirectory.empty())
+     env.emplace("KODI_WEB_CDM_DIR", cdmDirectory);
+--- a/xbmc/cores/WebPlayer/wayland/WebHostWayland.h
++++ b/xbmc/cores/WebPlayer/wayland/WebHostWayland.h
+@@ -21,12 +21,14 @@ namespace KODI
+ namespace WEB
+ {
+ 
++class CWebAudioServer;
+ class CWebVideoBufferPool;
+ 
+ /*!
+  * \brief The web host of Linux: the web client is a process spawned under a
+- * Wayland host and speaks kodi_web_v1, and its views are surfaces whose
+- * dmabufs become DRM PRIME pictures.
++ * Wayland host and speaks kodi_web_v1, its views are surfaces whose dmabufs
++ * become DRM PRIME pictures, and its audio sinks connect to a socket Kodi
++ * serves.
+  */
+ class CWebHostWayland : public IWebHost, public WAYLANDHOST::IWaylandHostObserver
+ {
+@@ -103,6 +105,7 @@ private:
+ 
+   IWebHostObserver* m_observer{nullptr};
+   std::unique_ptr<WAYLANDHOST::CWaylandHost> m_host;
++  std::unique_ptr<CWebAudioServer> m_audio;
+   const std::shared_ptr<CWebVideoBufferPool> m_pool;
+   // host thread only
+   std::map<std::string, WAYLANDHOST::CWaylandSurface*> m_views;
+--- /dev/null
++++ b/xbmc/cores/WebPlayer/wayland/kodi-web-audio.h
+@@ -0,0 +1,173 @@
++/* SPDX-License-Identifier: MIT */
++/*
++ * kodi-web-audio: the audio of a web page, played by Kodi's audio engine.
++ *
++ * The web engine's audio sink connects to the AF_UNIX SOCK_SEQPACKET socket
++ * Kodi names in KODI_WEB_AUDIO_SOCKET, one connection per sink. Every message
++ * starts with a uint32_t type; all fields are in host byte order, both ends
++ * run on the same host.
++ *
++ *  sink -> Kodi  HELLO          version
++ *  Kodi -> sink  HELLO_REPLY    version, the PCM encodings Kodi takes in its
++ *                               order of preference, for each compressed
++ *                               format the sample rates Kodi passes through,
++ *                               maximum channels; carries two descriptors
++ *                               (SCM_RIGHTS): the shared state page and an
++ *                               eventfd the sink signals after changing it
++ *  sink -> Kodi  FORMAT         generation, encoding, rate, channel positions
++ *  Kodi -> sink  FORMAT_REPLY   accepted or not
++ *  sink -> Kodi  DATA           generation, then the payload
++ *
++ * PCM payload is interleaved samples in the encoding of the last FORMAT,
++ * which names its byte order.
++ * AC3, E-AC3 and DTS payload is a stream of IEC 61937 bursts as Kodi's
++ * CAEPackIEC61937 writes them, which is what gst_audio_iec61937_payload()
++ * writes for G_BIG_ENDIAN: the preamble Pa, Pb, Pc, Pd and the codec frame's
++ * 16-bit words, all in the host's byte order, then zeros up to the burst
++ * length.
++ * Pd counts bytes for E-AC3 and bits otherwise. The bursts keep the sink's
++ * clock at the burst rate; Kodi plays the frames through its own
++ * passthrough path.
++ *
++ * The sink bumps the generation in the shared state when it drops what it
++ * has sent (a flush or a new format) and signals the eventfd; Kodi then drops
++ * every DATA of an older generation. Pausing works the same way through the
++ * paused field. Kodi publishes how far it got under a sequence counter, odd
++ * while it writes: the bytes of the current generation it has handed to the
++ * audio engine, the engine's delay and when it measured it, so the sink can
++ * report its delay without asking.
++ */
++
++#ifndef KODI_WEB_AUDIO_H
++#define KODI_WEB_AUDIO_H
++
++#include <stdint.h>
++
++#define KODI_WEB_AUDIO_VERSION 1
++#define KODI_WEB_AUDIO_ENV "KODI_WEB_AUDIO_SOCKET"
++#define KODI_WEB_AUDIO_MAX_CHANNELS 8
++#define KODI_WEB_AUDIO_MAX_MESSAGE 65536
++#define KODI_WEB_AUDIO_MAX_PCM 16
++
++enum kodi_web_audio_type
++{
++  KODI_WEB_AUDIO_HELLO = 1,
++  KODI_WEB_AUDIO_HELLO_REPLY,
++  KODI_WEB_AUDIO_FORMAT,
++  KODI_WEB_AUDIO_FORMAT_REPLY,
++  KODI_WEB_AUDIO_DATA,
++};
++
++enum kodi_web_audio_encoding
++{
++  KODI_WEB_AUDIO_U8 = 1,
++  KODI_WEB_AUDIO_S16LE,
++  KODI_WEB_AUDIO_S16BE,
++  /* 24 bits in 3 bytes */
++  KODI_WEB_AUDIO_S24LE,
++  KODI_WEB_AUDIO_S24BE,
++  /* 24 bits in the low 3 bytes of 32-bit words */
++  KODI_WEB_AUDIO_S24_32LE,
++  KODI_WEB_AUDIO_S24_32BE,
++  KODI_WEB_AUDIO_S32LE,
++  KODI_WEB_AUDIO_S32BE,
++  KODI_WEB_AUDIO_F32LE,
++  KODI_WEB_AUDIO_F32BE,
++  KODI_WEB_AUDIO_F64LE,
++  KODI_WEB_AUDIO_F64BE,
++  KODI_WEB_AUDIO_AC3,
++  KODI_WEB_AUDIO_EAC3,
++  KODI_WEB_AUDIO_DTS,
++};
++
++/* index of a compressed format in HELLO_REPLY's passthrough */
++enum kodi_web_audio_passthrough
++{
++  KODI_WEB_AUDIO_PT_AC3 = 0,
++  KODI_WEB_AUDIO_PT_EAC3,
++  KODI_WEB_AUDIO_PT_DTS,
++  KODI_WEB_AUDIO_PT_COUNT,
++};
++
++/* bit n of a passthrough rate mask stands for entry n of this list */
++#define KODI_WEB_AUDIO_RATES \
++  {8000,  11025, 12000, 16000, 22050,  24000,  32000, 44100, \
++   48000, 64000, 88200, 96000, 128000, 176400, 192000}
++
++enum kodi_web_audio_position
++{
++  KODI_WEB_AUDIO_POS_NONE = 0,
++  KODI_WEB_AUDIO_POS_FL,
++  KODI_WEB_AUDIO_POS_FR,
++  KODI_WEB_AUDIO_POS_FC,
++  KODI_WEB_AUDIO_POS_LFE,
++  KODI_WEB_AUDIO_POS_BL,
++  KODI_WEB_AUDIO_POS_BR,
++  KODI_WEB_AUDIO_POS_FLOC,
++  KODI_WEB_AUDIO_POS_FROC,
++  KODI_WEB_AUDIO_POS_BC,
++  KODI_WEB_AUDIO_POS_SL,
++  KODI_WEB_AUDIO_POS_SR,
++  KODI_WEB_AUDIO_POS_TFL,
++  KODI_WEB_AUDIO_POS_TFR,
++  KODI_WEB_AUDIO_POS_TFC,
++  KODI_WEB_AUDIO_POS_TC,
++  KODI_WEB_AUDIO_POS_TBL,
++  KODI_WEB_AUDIO_POS_TBR,
++  KODI_WEB_AUDIO_POS_TBC,
++};
++
++struct kodi_web_audio_hello
++{
++  uint32_t type;
++  uint32_t version;
++};
++
++struct kodi_web_audio_hello_reply
++{
++  uint32_t type;
++  uint32_t version;
++  uint32_t pcm_count;
++  uint32_t pcm[KODI_WEB_AUDIO_MAX_PCM];
++  uint32_t passthrough[KODI_WEB_AUDIO_PT_COUNT];
++  uint32_t max_channels;
++};
++
++struct kodi_web_audio_format
++{
++  uint32_t type;
++  uint32_t generation;
++  uint32_t encoding;
++  uint32_t rate;
++  uint32_t channels;
++  uint8_t positions[KODI_WEB_AUDIO_MAX_CHANNELS];
++};
++
++struct kodi_web_audio_format_reply
++{
++  uint32_t type;
++  uint32_t accepted;
++};
++
++struct kodi_web_audio_data
++{
++  uint32_t type;
++  uint32_t generation;
++};
++
++struct kodi_web_audio_shared
++{
++  /* written by the sink */
++  uint32_t generation;
++  uint32_t paused;
++  /* written by Kodi */
++  uint32_t sequence;
++  uint32_t applied_generation;
++  uint64_t consumed;
++  int64_t delay_ns;
++  int64_t stamp_ns;
++  uint32_t playing;
++  uint32_t reserved;
++};
++
++#endif
+--- a/xbmc/cores/WebPlayer/wayland/test/CMakeLists.txt
++++ b/xbmc/cores/WebPlayer/wayland/test/CMakeLists.txt
+@@ -1,4 +1,5 @@
+-set(SOURCES TestWebHostWayland.cpp)
++set(SOURCES TestWebHostWayland.cpp
++            TestWebAudioServer.cpp)
+ set(HEADERS)
+ 
+ core_add_test_library(webplayer_wayland_test)
+--- /dev/null
++++ b/xbmc/cores/WebPlayer/wayland/test/TestWebAudioServer.cpp
+@@ -0,0 +1,297 @@
++/*
++ *  Copyright (C) 2026 Team Kodi
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#include "ServiceBroker.h"
++#include "cores/AudioEngine/Interfaces/AE.h"
++#include "cores/AudioEngine/Interfaces/AEStream.h"
++#include "cores/WebPlayer/wayland/WebAudioServer.h"
++#include "cores/WebPlayer/wayland/kodi-web-audio.h"
++#include "threads/Event.h"
++
++#include <atomic>
++#include <bit>
++#include <cstdint>
++#include <cstring>
++#include <memory>
++#include <vector>
++
++#include <gtest/gtest.h>
++#include <sys/mman.h>
++#include <sys/socket.h>
++#include <unistd.h>
++
++using namespace KODI::WEB;
++
++namespace
++{
++
++constexpr unsigned int SAMPLE_RATE = 48000;
++constexpr bool NATIVE_BIG_ENDIAN = std::endian::native == std::endian::big;
++
++// Takes every frame it is given and counts the bytes across the streams the
++// engine makes, so the bytes that reached the engine stay visible after a
++// flush or a new format
++class CEngineStream : public IAEStream
++{
++public:
++  CEngineStream(uint64_t* fed, CEvent* taken) : m_fed(fed), m_taken(taken) {}
++
++  unsigned int GetSpace() override { return 0; }
++  unsigned int AddData(const uint8_t* const* data,
++                       unsigned int offset,
++                       unsigned int frames,
++                       ExtData* extData) override
++  {
++    *m_fed += static_cast<uint64_t>(frames) * GetFrameSize();
++    m_taken->Set();
++    return frames;
++  }
++  double GetDelay() override { return *m_fed; }
++  CAESyncInfo GetSyncInfo() override { return {}; }
++  bool IsBuffering() override { return false; }
++  double GetCacheTime() override { return 0.0; }
++  double GetCacheTotal() override { return 1.0; }
++  double GetMaxDelay() override { return 1.0; }
++  void Pause() override {}
++  void Resume() override {}
++  void Drain(bool wait) override {}
++  bool IsDraining() override { return false; }
++  bool IsDrained() override { return true; }
++  void Flush() override {}
++  float GetVolume() override { return 1.0f; }
++  void SetVolume(float volume) override {}
++  float GetReplayGain() override { return 1.0f; }
++  void SetReplayGain(float factor) override {}
++  float GetAmplification() override { return 1.0f; }
++  void SetAmplification(float amplify) override {}
++  void SetFFmpegInfo(int profile,
++                     enum AVMatrixEncoding matrix_encoding,
++                     enum AVAudioServiceType audio_service_type) override
++  {
++  }
++  unsigned int GetFrameSize() const override { return 4; }
++  unsigned int GetChannelCount() const override { return 2; }
++  unsigned int GetSampleRate() const override { return SAMPLE_RATE; }
++  enum AEDataFormat GetDataFormat() const override { return AE_FMT_S16NE; }
++  double GetResampleRatio() override { return 1.0; }
++  void SetResampleRatio(double ratio) override {}
++  void SetResampleMode(int mode) override {}
++  void RegisterAudioCallback(IAudioCallback* pCallback) override {}
++  void UnRegisterAudioCallback() override {}
++  void RegisterSlave(IAEStream* stream) override {}
++
++private:
++  uint64_t* m_fed;
++  CEvent* m_taken;
++};
++
++class CEngine : public IAE
++{
++public:
++  CEngine() = default;
++
++  bool Suspend() override { return true; }
++  bool Resume() override { return true; }
++  float GetVolume() override { return 1.0f; }
++  void SetVolume(const float volume) override {}
++  void SetMute(const bool enabled) override {}
++  bool IsMuted() override { return false; }
++  StreamPtr MakeStream(AEAudioFormat& audioFormat,
++                       unsigned int options,
++                       IAEClockCallback* clock) override
++  {
++    return StreamPtr(new CEngineStream(&m_fed, &m_taken), IAEStreamDeleter(*this));
++  }
++  SoundPtr MakeSound(const std::string& file) override { return {}; }
++  void EnumerateOutputDevices(AEDeviceList& devices, bool passthrough) override {}
++
++  uint64_t m_fed{0};
++  CEvent m_taken;
++  CEvent m_freed;
++
++protected:
++  void Start() override {}
++
++private:
++  bool FreeStream(IAEStream* stream, bool finish) override
++  {
++    delete static_cast<CEngineStream*>(stream);
++    m_freed.Set();
++    return true;
++  }
++  void FreeSound(IAESound* sound) override {}
++};
++
++int64_t DelayNs(const kodi_web_audio_shared* page)
++{
++  return std::atomic_ref<const int64_t>(page->delay_ns).load(std::memory_order_acquire);
++}
++
++void RaiseGeneration(kodi_web_audio_shared* page, uint32_t generation)
++{
++  std::atomic_ref<uint32_t>(page->generation).store(generation, std::memory_order_release);
++}
++
++void Pause(kodi_web_audio_shared* page)
++{
++  std::atomic_ref<uint32_t>(page->paused).store(1, std::memory_order_release);
++}
++
++void Signal(int fd)
++{
++  const uint64_t one = 1;
++  ASSERT_EQ(write(fd, &one, sizeof(one)), static_cast<ssize_t>(sizeof(one)));
++}
++
++class TestWebAudioServer : public testing::Test
++{
++protected:
++  void SetUp() override
++  {
++    CServiceBroker::RegisterAE(&m_engine);
++    ASSERT_EQ(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, m_pair), 0);
++    m_stream = std::make_unique<CWebAudioStream>(m_pair[1]);
++    m_stream->Start();
++  }
++
++  void TearDown() override
++  {
++    m_stream.reset();
++    CServiceBroker::UnregisterAE();
++
++    if (m_page)
++      munmap(m_page, sizeof(*m_page));
++    m_page = nullptr;
++    for (int fd : {m_pair[0], m_pageFd, m_eventFd})
++    {
++      if (fd >= 0)
++        close(fd);
++    }
++  }
++
++  void SendHello(int fd)
++  {
++    const kodi_web_audio_hello hello{KODI_WEB_AUDIO_HELLO, KODI_WEB_AUDIO_VERSION};
++    ASSERT_EQ(send(fd, &hello, sizeof(hello), MSG_NOSIGNAL), static_cast<ssize_t>(sizeof(hello)));
++  }
++
++  // The reply carries the shared state page and the eventfd, so receiving it
++  // is where the client gets both
++  void ExpectHelloReply(int fd)
++  {
++    auto reply = std::make_unique<kodi_web_audio_hello_reply>();
++    alignas(cmsghdr) char control[CMSG_SPACE(sizeof(int) * 2)]{};
++    iovec iov{reply.get(), sizeof(*reply)};
++    msghdr msg{};
++    msg.msg_iov = &iov;
++    msg.msg_iovlen = 1;
++    msg.msg_control = control;
++    msg.msg_controllen = sizeof(control);
++
++    ASSERT_GT(recvmsg(fd, &msg, 0), 0);
++    ASSERT_EQ(reply->type, static_cast<uint32_t>(KODI_WEB_AUDIO_HELLO_REPLY));
++
++    cmsghdr* cmsg = CMSG_FIRSTHDR(&msg);
++    ASSERT_NE(cmsg, nullptr);
++    ASSERT_EQ(cmsg->cmsg_level, SOL_SOCKET);
++    ASSERT_EQ(cmsg->cmsg_type, SCM_RIGHTS);
++    ASSERT_EQ(cmsg->cmsg_len, CMSG_LEN(sizeof(int) * 2));
++    int fds[2]{};
++    std::memcpy(fds, CMSG_DATA(cmsg), sizeof(fds));
++    m_pageFd = fds[0];
++    m_eventFd = fds[1];
++    m_page = static_cast<kodi_web_audio_shared*>(
++        mmap(nullptr, sizeof(*m_page), PROT_READ | PROT_WRITE, MAP_SHARED, m_pageFd, 0));
++    ASSERT_NE(m_page, MAP_FAILED);
++  }
++
++  void SendFormat(int fd, uint32_t generation)
++  {
++    kodi_web_audio_format format{};
++    format.type = KODI_WEB_AUDIO_FORMAT;
++    format.generation = generation;
++    format.encoding = NATIVE_BIG_ENDIAN ? KODI_WEB_AUDIO_S16BE : KODI_WEB_AUDIO_S16LE;
++    format.rate = SAMPLE_RATE;
++    format.channels = 2;
++    format.positions[0] = KODI_WEB_AUDIO_POS_FL;
++    format.positions[1] = KODI_WEB_AUDIO_POS_FR;
++    ASSERT_EQ(send(fd, &format, sizeof(format), MSG_NOSIGNAL),
++              static_cast<ssize_t>(sizeof(format)));
++  }
++
++  void ExpectFormatAccepted(int fd)
++  {
++    kodi_web_audio_format_reply reply{};
++    ASSERT_EQ(recv(fd, &reply, sizeof(reply), 0), static_cast<ssize_t>(sizeof(reply)));
++    ASSERT_EQ(reply.type, static_cast<uint32_t>(KODI_WEB_AUDIO_FORMAT_REPLY));
++    ASSERT_EQ(reply.accepted, 1u);
++  }
++
++  // one message carries two stereo frames
++  void SendData(int fd, uint32_t generation, uint16_t firstSample)
++  {
++    const uint16_t samples[4] = {firstSample, static_cast<uint16_t>(firstSample + 1),
++                                 static_cast<uint16_t>(firstSample + 2),
++                                 static_cast<uint16_t>(firstSample + 3)};
++    std::vector<uint8_t> message(sizeof(kodi_web_audio_data) + sizeof(samples), 0);
++    const kodi_web_audio_data header{KODI_WEB_AUDIO_DATA, generation};
++    std::memcpy(message.data(), &header, sizeof(header));
++    std::memcpy(message.data() + sizeof(header), samples, sizeof(samples));
++    ASSERT_EQ(send(fd, message.data(), message.size(), MSG_NOSIGNAL),
++              static_cast<ssize_t>(message.size()));
++  }
++
++  CEngine m_engine;
++  std::unique_ptr<CWebAudioStream> m_stream;
++  int m_pair[2]{-1, -1};
++  int m_pageFd{-1};
++  int m_eventFd{-1};
++  kodi_web_audio_shared* m_page{nullptr};
++};
++
++TEST_F(TestWebAudioServer, DataOfARaisedGenerationReachesTheSink)
++{
++  const int sink = m_pair[0];
++  SendHello(sink);
++  ExpectHelloReply(sink);
++  SendFormat(sink, 0);
++  ExpectFormatAccepted(sink);
++
++  SendData(sink, 0, 1);
++  m_engine.m_taken.Wait();
++
++  RaiseGeneration(m_page, 1);
++  SendData(sink, 1, 3);
++  Signal(m_eventFd);
++
++  // The reply tells the stream has handled the data above, and the new
++  // format keeps the page from forgetting what reached the engine
++  SendFormat(sink, 2);
++  ExpectFormatAccepted(sink);
++
++  EXPECT_EQ(DelayNs(m_page), 16000000000);
++}
++
++} // unnamed namespace
++
++TEST_F(TestWebAudioServer, APausedStreamWithDataWaitingEndsWithItsSink)
++{
++  const int sink = m_pair[0];
++  SendHello(sink);
++  ExpectHelloReply(sink);
++  SendFormat(sink, 0);
++  ExpectFormatAccepted(sink);
++
++  Pause(m_page);
++  SendData(sink, 0, 1);
++  close(sink);
++  m_pair[0] = -1;
++
++  m_engine.m_freed.Wait();
++  EXPECT_EQ(m_engine.m_fed, 0u);
++}

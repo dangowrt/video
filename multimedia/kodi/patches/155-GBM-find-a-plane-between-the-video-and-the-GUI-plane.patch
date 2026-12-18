@@ -1,0 +1,323 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Daniel Golle <daniel@makrotopia.org>
+Date: Thu, 5 Nov 2026 23:25:35 +0000
+Subject: [PATCH] GBM: find a plane between the video and the GUI plane
+
+A client that composes a layer of its own over the video, such as a web
+page with its video on the video plane, needs a third plane stacked
+between the video and the GUI plane. FindOverlayPlane() picks a free
+plane of the CRTC for the layer's format. MoveOnTopOf() moves two
+planes to the ends of their zpos ranges, which leaves no level in
+between, so the three planes get the lowest, a middle and the highest
+level, around any of them whose zpos is fixed, and the request of the
+next frame carries those levels with the layer's buffer.
+
+The plane keeps its role until ReleaseOverlayPlane() or until a plane
+choice makes it the GUI or the video plane, and the commit after a
+plane choice, which switches off every plane without a role, leaves it
+on. IsStackedPlane() holds that decision for the unit tests.
+
+Signed-off-by: Daniel Golle <daniel@makrotopia.org>
+---
+ xbmc/windowing/gbm/drm/DRMAtomic.cpp          |  6 +-
+ xbmc/windowing/gbm/drm/DRMPlaneStack.cpp      | 19 +++++
+ xbmc/windowing/gbm/drm/DRMPlaneStack.h        | 19 +++++
+ xbmc/windowing/gbm/drm/DRMUtils.cpp           | 49 ++++++++++++
+ xbmc/windowing/gbm/drm/DRMUtils.h             | 10 +++
+ .../gbm/drm/test/TestDRMPlaneStack.cpp        | 78 +++++++++++++++++++
+ 6 files changed, 178 insertions(+), 3 deletions(-)
+
+--- a/xbmc/windowing/gbm/drm/DRMAtomic.cpp
++++ b/xbmc/windowing/gbm/drm/DRMAtomic.cpp
+@@ -42,11 +42,11 @@ void CDRMAtomic::DrmAtomicCommit(int fb_
+       flags |= DRM_MODE_ATOMIC_ALLOW_MODESET;
+     }
+ 
++    const auto id = [](const CDRMPlane* plane) { return plane ? plane->GetId() : 0; };
++
+     for (const auto& plane : m_planes)
+     {
+-      if (m_gui_plane != nullptr && m_gui_plane->GetId() == plane->GetId())
+-        continue;
+-      if (m_video_plane != nullptr && m_video_plane->GetId() == plane->GetId())
++      if (IsStackedPlane(plane->GetId(), id(m_gui_plane), id(m_video_plane), id(m_overlay_plane)))
+         continue;
+ 
+       uint64_t planeid = plane->GetPropertyValue("CRTC_ID").value_or(0);
+--- a/xbmc/windowing/gbm/drm/DRMPlaneStack.cpp
++++ b/xbmc/windowing/gbm/drm/DRMPlaneStack.cpp
+@@ -8,6 +8,8 @@
+ 
+ #include "DRMPlaneStack.h"
+ 
++#include <algorithm>
++
+ using namespace KODI::WINDOWING::GBM;
+ 
+ namespace
+@@ -53,3 +55,20 @@ std::optional<PlaneLevels> KODI::WINDOWI
+ 
+   return {};
+ }
++
++std::optional<PlaneLevels> KODI::WINDOWING::GBM::StackPlaneLevels(const PlaneZpos& bottom,
++                                                                  const PlaneZpos& middle,
++                                                                  const PlaneZpos& top)
++{
++  const uint64_t low = bottom.immutable ? bottom.level : bottom.min;
++  const uint64_t high = top.immutable ? top.level : top.max;
++  const uint64_t mid = middle.immutable ? middle.level : std::max(middle.min, low + 1);
++  if (mid <= low || mid >= high || (!middle.immutable && mid > middle.max))
++    return {};
++
++  PlaneLevels levels;
++  MovePlane(levels, bottom, low);
++  MovePlane(levels, middle, mid);
++  MovePlane(levels, top, high);
++  return levels;
++}
+--- a/xbmc/windowing/gbm/drm/DRMPlaneStack.h
++++ b/xbmc/windowing/gbm/drm/DRMPlaneStack.h
+@@ -42,6 +42,25 @@ using PlaneLevels = std::map<uint32_t, u
+  */
+ std::optional<PlaneLevels> StackPlaneLevels(const PlaneZpos& bottom, const PlaneZpos& top);
+ 
++/*!
++ * \brief The levels that stack three planes: the lowest, a middle and the highest
++ *        level of their ranges, around any plane whose level is fixed
++ * \return the levels to set, none for a plane that keeps its level, or nullopt
++ *         when the planes cannot be stacked that way
++ */
++std::optional<PlaneLevels> StackPlaneLevels(const PlaneZpos& bottom,
++                                            const PlaneZpos& middle,
++                                            const PlaneZpos& top);
++
++/*!
++ * \brief Whether a plane is one of the planes with a role, each given by its
++ *        id or 0 for none
++ */
++constexpr bool IsStackedPlane(uint32_t plane, uint32_t gui, uint32_t video, uint32_t overlay)
++{
++  return plane != 0 && (plane == gui || plane == video || plane == overlay);
++}
++
+ } // namespace GBM
+ } // namespace WINDOWING
+ } // namespace KODI
+--- a/xbmc/windowing/gbm/drm/DRMUtils.cpp
++++ b/xbmc/windowing/gbm/drm/DRMUtils.cpp
+@@ -216,6 +216,7 @@ bool CDRMUtils::FindGuiPlane(uint32_t fo
+         CLog::LogF(LOGWARNING, "gui plane moved, releasing live D2P video plane reservation");
+       m_video_plane = nullptr;
+       m_gui_plane = plane.get();
++      ReleaseTakenOverlayPlane();
+       CLog::LogF(LOGINFO, "Using gui plane [{}x{}] id:{}, format:{}, modifier:{}, crtc id:{}",
+                  res.iWidth, res.iHeight, m_gui_plane->GetId(), DRMHELPERS::FourCCToString(format),
+                  DRMHELPERS::ModifierToString(modifier), m_crtc->GetId());
+@@ -273,6 +274,7 @@ bool CDRMUtils::FindVideoPlane(uint32_t
+       m_crtc = crtc;
+       m_gui_plane = nullptr;
+       m_video_plane = plane.get();
++      ReleaseTakenOverlayPlane();
+       CLog::LogF(LOGINFO, "Using video plane [{}x{}] id:{}, format:{}, modifier:{}, crtc id:{}",
+                  res.iWidth, res.iHeight, m_video_plane->GetId(),
+                  DRMHELPERS::FourCCToString(format), DRMHELPERS::ModifierToString(modifier),
+@@ -302,6 +304,25 @@ bool CDRMUtils::StackPlanes(CDRMPlane* b
+   return top->MoveOnTopOf(bottom, levels) && SetPlaneLevels(std::move(levels));
+ }
+ 
++bool CDRMUtils::StackPlanes(CDRMPlane* bottom, CDRMPlane* middle, CDRMPlane* top)
++{
++  const std::optional<PlaneLevels> moved =
++      StackPlaneLevels(bottom->GetZpos(m_plane_levels), middle->GetZpos(m_plane_levels),
++                       top->GetZpos(m_plane_levels));
++  if (!moved)
++    return false;
++
++  PlaneLevels levels = *moved;
++  levels.insert(m_plane_levels.begin(), m_plane_levels.end());
++  return SetPlaneLevels(std::move(levels));
++}
++
++void CDRMUtils::ReleaseTakenOverlayPlane()
++{
++  if (m_overlay_plane == m_gui_plane || m_overlay_plane == m_video_plane)
++    m_overlay_plane = nullptr;
++}
++
+ bool CDRMUtils::GuiPlaneBlends() const
+ {
+   const auto output_format =
+@@ -387,6 +408,7 @@ bool CDRMUtils::FindVideoAndGuiPlane(uin
+ 
+     m_gui_plane = gui_plane;
+     m_video_plane = video_plane;
++    ReleaseTakenOverlayPlane();
+ 
+     CLog::LogF(LOGINFO,
+                "Using gui plane [{}x{}] id:{}, video plane [{}x{}] id:{} on "
+@@ -449,6 +471,32 @@ std::vector<std::pair<uint32_t, uint64_t
+   return formats;
+ }
+ 
++CDRMPlane* CDRMUtils::FindOverlayPlane(uint32_t format,
++                                       uint64_t modifier,
++                                       uint64_t width,
++                                       uint64_t height)
++{
++  if (!m_video_plane || !m_gui_plane)
++    return nullptr;
++
++  for (auto& plane : m_planes)
++  {
++    if (plane.get() == m_video_plane || plane.get() == m_gui_plane ||
++        !plane->Check(width, height, format, modifier, m_crtc, PLANE_TYPE_ANY) ||
++        !StackPlanes(m_video_plane, plane.get(), m_gui_plane))
++      continue;
++
++    plane->SetFormat(format);
++    plane->SetModifier(modifier);
++    CLog::LogF(LOGINFO,
++               "Using overlay plane [{}x{}] id:{} between video plane id:{} and gui plane id:{}",
++               width, height, plane->GetId(), m_video_plane->GetId(), m_gui_plane->GetId());
++    m_overlay_plane = plane.get();
++    return m_overlay_plane;
++  }
++  return nullptr;
++}
++
+ void CDRMUtils::PrintDrmDeviceInfo(drmDevicePtr device)
+ {
+   std::string message;
+@@ -862,6 +910,7 @@ void CDRMUtils::DestroyDrm()
+   m_orig_crtc = nullptr;
+   m_video_plane = nullptr;
+   m_gui_plane = nullptr;
++  m_overlay_plane = nullptr;
+   m_plane_levels.clear();
+ }
+ 
+--- a/xbmc/windowing/gbm/drm/DRMUtils.h
++++ b/xbmc/windowing/gbm/drm/DRMUtils.h
+@@ -78,6 +78,12 @@ public:
+   void ReleaseVideoPlane() { m_video_plane = nullptr; }
+   //! \brief The formats and modifiers of the planes FindVideoAndGuiPlane() can take for video
+   std::vector<std::pair<uint32_t, uint64_t>> GetVideoFormats();
++  /*!
++   * \brief A free plane stacked between the video and the GUI plane, or nullptr. A commit
++   *        after a plane choice leaves the plane on until ReleaseOverlayPlane().
++   */
++  CDRMPlane* FindOverlayPlane(uint32_t format, uint64_t modifier, uint64_t width, uint64_t height);
++  void ReleaseOverlayPlane() { m_overlay_plane = nullptr; }
+   bool HasQuirk(int quirk) const { return m_drm_quirks & quirk; }
+ 
+   std::vector<std::string> GetConnectedConnectorNames();
+@@ -107,6 +113,7 @@ protected:
+   CDRMCrtc* m_orig_crtc{nullptr};
+   CDRMPlane* m_video_plane{nullptr};
+   CDRMPlane* m_gui_plane{nullptr};
++  CDRMPlane* m_overlay_plane{nullptr};
+   // zpos levels of a plane choice, for the next commit to carry
+   PlaneLevels m_plane_levels;
+   drmModeModeInfo* m_mode = nullptr;
+@@ -130,6 +137,9 @@ private:
+   //! \brief Keep the levels for the next commit when the display takes them
+   bool SetPlaneLevels(PlaneLevels levels);
+   bool StackPlanes(CDRMPlane* bottom, CDRMPlane* top);
++  bool StackPlanes(CDRMPlane* bottom, CDRMPlane* middle, CDRMPlane* top);
++  //! \brief End the overlay role of a plane that became the GUI or the video plane
++  void ReleaseTakenOverlayPlane();
+   bool GuiPlaneBlends() const;
+   //! \brief Each plane that fits the GUI with each plane it can be stacked above
+   std::vector<PlanePair> GetPlanePairs();
+--- a/xbmc/windowing/gbm/drm/test/TestDRMPlaneStack.cpp
++++ b/xbmc/windowing/gbm/drm/test/TestDRMPlaneStack.cpp
+@@ -16,6 +16,7 @@ namespace
+ {
+ 
+ constexpr uint32_t LOWER_ID = 31;
++constexpr uint32_t MIDDLE_ID = 34;
+ constexpr uint32_t UPPER_ID = 37;
+ 
+ PlaneZpos Mutable(uint32_t id, uint64_t level, uint64_t min, uint64_t max)
+@@ -104,3 +105,80 @@ TEST(TestDRMPlaneStack, PairWithoutZposS
+ 
+   EXPECT_FALSE(StackPlaneLevels(WithoutZpos(UPPER_ID), WithoutZpos(LOWER_ID)).has_value());
+ }
++
++TEST(TestDRMPlaneStack, TripleTakesLowestMiddleAndHighestLevel)
++{
++  const auto levels = StackPlaneLevels(Mutable(LOWER_ID, 1, 0, 2), Mutable(MIDDLE_ID, 0, 0, 2),
++                                       Mutable(UPPER_ID, 1, 0, 2));
++
++  ASSERT_TRUE(levels.has_value());
++  EXPECT_EQ(*levels, (PlaneLevels{{LOWER_ID, 0}, {MIDDLE_ID, 1}, {UPPER_ID, 2}}));
++}
++
++TEST(TestDRMPlaneStack, TripleLeavesOutThePlanesAlreadyInPlace)
++{
++  const auto stacked = StackPlaneLevels(Mutable(LOWER_ID, 0, 0, 2), Mutable(MIDDLE_ID, 1, 0, 2),
++                                        Mutable(UPPER_ID, 2, 0, 2));
++  ASSERT_TRUE(stacked.has_value());
++  EXPECT_TRUE(stacked->empty());
++
++  const auto bottomStays = StackPlaneLevels(Mutable(LOWER_ID, 0, 0, 2), Mutable(MIDDLE_ID, 0, 0, 2),
++                                            Mutable(UPPER_ID, 0, 0, 2));
++  ASSERT_TRUE(bottomStays.has_value());
++  EXPECT_EQ(*bottomStays, (PlaneLevels{{MIDDLE_ID, 1}, {UPPER_ID, 2}}));
++}
++
++TEST(TestDRMPlaneStack, TripleStacksAroundFixedPlanes)
++{
++  const auto aboveFixed = StackPlaneLevels(Immutable(LOWER_ID, 1), Mutable(MIDDLE_ID, 0, 0, 3),
++                                           Mutable(UPPER_ID, 0, 0, 3));
++  ASSERT_TRUE(aboveFixed.has_value());
++  EXPECT_EQ(*aboveFixed, (PlaneLevels{{MIDDLE_ID, 2}, {UPPER_ID, 3}}));
++
++  const auto between =
++      StackPlaneLevels(Immutable(LOWER_ID, 0), Mutable(MIDDLE_ID, 4, 0, 5), Immutable(UPPER_ID, 2));
++  ASSERT_TRUE(between.has_value());
++  EXPECT_EQ(*between, (PlaneLevels{{MIDDLE_ID, 1}}));
++
++  const auto allFixed =
++      StackPlaneLevels(Immutable(LOWER_ID, 0), Immutable(MIDDLE_ID, 1), Immutable(UPPER_ID, 2));
++  ASSERT_TRUE(allFixed.has_value());
++  EXPECT_TRUE(allFixed->empty());
++}
++
++TEST(TestDRMPlaneStack, TripleWithoutALevelInBetweenCannotBeStacked)
++{
++  EXPECT_FALSE(StackPlaneLevels(Mutable(LOWER_ID, 0, 0, 1), Mutable(MIDDLE_ID, 0, 0, 1),
++                                Mutable(UPPER_ID, 1, 0, 1))
++                   .has_value());
++  EXPECT_FALSE(StackPlaneLevels(Mutable(LOWER_ID, 0, 0, 2), Mutable(MIDDLE_ID, 3, 3, 4),
++                                Mutable(UPPER_ID, 2, 0, 2))
++                   .has_value());
++  EXPECT_FALSE(StackPlaneLevels(Immutable(LOWER_ID, 2), Mutable(MIDDLE_ID, 0, 0, 2),
++                                Mutable(UPPER_ID, 0, 0, 5))
++                   .has_value());
++  EXPECT_FALSE(
++      StackPlaneLevels(Immutable(LOWER_ID, 0), Immutable(MIDDLE_ID, 0), Mutable(UPPER_ID, 0, 0, 2))
++          .has_value());
++  EXPECT_FALSE(
++      StackPlaneLevels(WithoutZpos(LOWER_ID), WithoutZpos(MIDDLE_ID), WithoutZpos(UPPER_ID))
++          .has_value());
++}
++
++TEST(TestDRMPlaneStack, PlanesWithARoleAreStacked)
++{
++  constexpr uint32_t gui = 39;
++  constexpr uint32_t video = 33;
++  constexpr uint32_t overlay = 43;
++  constexpr uint32_t other = 51;
++
++  EXPECT_TRUE(IsStackedPlane(gui, gui, video, overlay));
++  EXPECT_TRUE(IsStackedPlane(video, gui, video, overlay));
++  EXPECT_TRUE(IsStackedPlane(overlay, gui, video, overlay));
++  EXPECT_FALSE(IsStackedPlane(other, gui, video, overlay));
++
++  EXPECT_FALSE(IsStackedPlane(overlay, gui, video, 0));
++  EXPECT_TRUE(IsStackedPlane(video, 0, video, 0));
++  EXPECT_FALSE(IsStackedPlane(gui, 0, video, 0));
++  EXPECT_FALSE(IsStackedPlane(other, 0, 0, 0));
++}
